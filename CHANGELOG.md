@@ -4,6 +4,52 @@ All notable changes to Claudstermind. The newest version's number must match
 `package.json` (`changelog-version.test.mjs` enforces it — a bump can't merge undocumented).
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions are semver.
 
+## [2.4.1] - 2026-12-01
+### Fixed — a queued (orange) prompt that survived a reload in the durable outbox was invisible, not lost
+
+*"ive sent a prompt, appearing with orange, then when i reload the website, it looks like this, so
+why the fuck has my prompt been deleted? ... i think this is still a fucking bug, innit?"* — a
+screenshot showed the orange "queued — sending once this turn finishes" bubble present before a
+reload, and gone after one, with the turn still visibly "thinking".
+
+**It hadn't been deleted.** `pactOutboxAbsorbQueues()` already backs a queued message up to durable
+`localStorage` before any unload — a reload's own `pagehide` included — specifically so a message
+typed right before closing/reloading the tab survives. But the orange bubble is rendered ONLY from
+the live, in-memory `t._queue`, which a genuine page reload always wipes to nothing on the way back
+in. Nothing ever read the durable backup back INTO `t._queue` on restore — so a message that was
+never actually lost sat safely (and correctly) in the outbox while looking, on screen, identical to
+one that had been. This was most confusing in exactly the reported case: the turn it's waiting on
+was STILL busy after the reload, and `pactOutboxFlush()` deliberately skips a busy tab (so it never
+interleaves into a running turn) — meaning nothing even tried to resend it and incidentally reveal it
+still existed. The message could have sat invisible indefinitely.
+
+**Fix:** `pactRestoreState()` now rehydrates `t._queue` from the outbox once it knows the real tabs/
+keys — any outbox entry belonging to a tab still open reappears as the same orange "queued" bubble,
+carrying its original backup id so draining or removing it purges that real backup rather than
+writing a redundant new one. Idempotent — won't double-queue an entry a tab's queue already carries.
+
+New tests: `lib/pactOutboxBackup.test.mjs` (+9 — the two new pure helpers executed for real, plus
+wiring checks that restore calls the rehydration and that it's idempotent). Full suite: 2502 passing.
+
+**Deploy note: web-only (`app.js`) — no engine restart needed, a page reload picks it up.**
+
+### Investigated — "the Pact master conversation is thinking for almost 60 minutes, is it stuck?"
+
+Checked directly against the live engine: the Master session's own transcript file had not been
+written to in over an hour, and — more tellingly — **no running process anywhere on the box was
+resuming that session's key** (every other live session has a matching `--resume=<key>` process;
+this one had none). That is strong, concrete evidence of a genuinely orphaned turn, not legitimate
+silent "deep work" (which the engine deliberately does NOT time out — see the `_runQueryOnce` doc
+comment in `lib/claudeSession.mjs`, "a hung SDK turn... reporting BUSY is the honest answer, not a
+bug" — that reasoning assumes the stream is still open, which this session's own process list says it
+was not). Could not safely pin the exact root cause (no sessiond logs covered the window, and the
+multi-key usage/exhaustion state lives only in the running process's memory, not on disk, so it
+can't be inspected from outside without risking the live engine). **Recommended fix in the moment:
+press the red "Stop" button** — the SAME interrupt path this exact class of hang is designed to be
+recovered from — rather than taking any improvised action against a live production session. No
+code change shipped for this half; flagged for a follow-up investigation with engine-side logging if
+it recurs.
+
 ## [2.4.0] - 2026-11-28
 ### Added — the Pact REPL terminal now shows ambient agent activity, not just manual runs
 

@@ -4031,6 +4031,41 @@ function pactOutboxAbsorbQueues() {
     if (t.key && t._queue && t._queue.length) { for (const q of pactQueueNeedingBackup(t._queue)) q._outboxId = pactOutboxAdd(t.key, q.text, q.images); }
   }
 }
+/** Turn an outbox entry back into a live queue item — the SAME shape pactChatDispatch's own queuing
+ *  path pushes (`{ text, images, at }`), carrying the entry's existing `_outboxId` so draining/removing
+ *  it purges that one real backup rather than writing a redundant new one on the next absorb. Pure. */
+function pactOutboxEntryToQueueItem(e) {
+  return { text: e.text, images: e.images || [], at: e.ts || Date.now(), _outboxId: e.id };
+}
+/** Every outbox entry that belongs to tab `key` — pure (no localStorage access itself; the caller
+ *  loads the list once for every tab). */
+function pactOutboxEntriesForKey(outbox, key) {
+  return (Array.isArray(outbox) ? outbox : []).filter((e) => e && e.sessionKey === key);
+}
+/** REGRESSION (live report): "ive sent a prompt, appearing with orange, then when i reload the
+ *  website, it looks like this... why the fuck has my prompt been deleted?" It hadn't been —
+ *  pactOutboxAbsorbQueues already backs a queued message up to durable storage before any unload,
+ *  including a reload's own `pagehide`. But nothing ever read that backup back INTO `t._queue` on the
+ *  way back in, and the orange bubble renders ONLY from `t._queue` (a fresh reload starts with none) —
+ *  so the message sat safely in the outbox, genuinely never lost, while looking exactly like it had
+ *  been. Worst when the turn it's waiting on is STILL busy after the reload (the live report's own
+ *  case, a turn still "thinking") — `pactOutboxFlush` deliberately skips a busy tab rather than
+ *  interleave into a running turn, so there was nothing to even trigger a resend and show the message
+ *  existed at all. Called once restore knows the real tabs/keys; re-queues anything still pending —
+ *  it then drains/purges exactly like any other queued item already does. Idempotent (skips an
+ *  `_outboxId` the tab's queue already carries), so a repeated restore call never duplicates a bubble. */
+function pactRehydrateQueuesFromOutbox() {
+  if (!PACT_CHAT) return;
+  const outbox = pactOutboxLoad();
+  if (!outbox.length) return;
+  for (const t of PACT_CHAT.tabs) {
+    if (!t.key) continue;
+    const have = new Set((t._queue || []).map((q) => q && q._outboxId).filter(Boolean));
+    const mine = pactOutboxEntriesForKey(outbox, t.key).filter((e) => !have.has(e.id));
+    if (!mine.length) continue;
+    t._queue = [...(t._queue || []), ...mine.map(pactOutboxEntryToQueueItem)];
+  }
+}
 // ===== end PACT CHAT OUTBOX =====
 // ===== CORE MULTI-CHAT — pure conversation-slot helpers (sliced for unit tests; see lib/coreMultiChat.test.mjs)
 // Off by default (round 33 design: one repository usually means one thread, and tabs nobody asked for
@@ -8597,6 +8632,10 @@ async function pactRestoreState() {
   // treated as "foreign" by some OTHER device's guard (knownKeys only protects tabs the SERVER already
   // has that WE are about to omit; it never affects tabs we already hold).
   try { for (const t of (PACT_CHAT && PACT_CHAT.tabs) || []) if (t.key) PACT_IDE_KNOWN_KEYS.add(t.key); } catch {}
+  // A message backed up to the durable outbox before this reload (see pactOutboxAbsorbQueues) must
+  // show as the SAME orange "queued" bubble it always was, not just silently sit invisible in
+  // localStorage until it happens to flush — see pactRehydrateQueuesFromOutbox's own doc comment.
+  try { pactRehydrateQueuesFromOutbox(); pactChatRender(); } catch {}
   PACT_RESTORE_STATE = "ok";
   PACT_STATE_READY = true;   // from here on, user changes persist — only AFTER a confirmed load, never after a failure
 }
