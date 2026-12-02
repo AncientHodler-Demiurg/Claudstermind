@@ -4,6 +4,38 @@ All notable changes to Claudstermind. The newest version's number must match
 `package.json` (`changelog-version.test.mjs` enforces it — a bump can't merge undocumented).
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions are semver.
 
+## [2.4.2] - 2026-12-02
+### Fixed — a long reply's "Show full reply" toggle re-collapsed itself on mobile
+
+*"Bro a compacted output, I keep expanding it on mobile because I want to read it, it collapses back
+in and I can't tease it because it keeps collapsing. Can you check and fix it."*
+
+**Root cause, reproduced for real:** a long assistant reply collapses to a fixed height by default
+with a "▾ Show full reply" button. That button only ever had a bare `click` listener. Reading a long
+collapsed reply means SCROLLING the page past it — and on plain mobile touch handling, a finger that
+is panning/scrolling the page and happens to lift off while over the button still synthesizes a
+click there, toggling it right back closed the instant you scroll down to read what you just opened.
+Confirmed with a DOM-stub test that reproduces the exact gesture (tap to expand, then a scroll whose
+release lands on the same button): it re-collapsed every time, exactly as reported.
+
+The SAME class of touch issue (a synthetic click firing a second time after a touchend already
+handled the same tap — "ghost-tap double-fire") was already fixed, ad hoc, for several OTHER buttons
+in this file, each tagged "README §9" — but as a local closure (`onTap`) living only inside
+`viewPactMobile`, never reused elsewhere.
+
+**Fix:** promoted that exact logic into one shared `wsTapSafe(node, fn)` — a tap fires once, cleanly,
+on both desktop (plain click) and mobile (a stationary touchend, with `preventDefault()` suppressing
+the trailing synthetic click); a touch that moved past a small threshold (a real scroll/drag) falls
+through to native scrolling and fires nothing. Wired onto the reply-collapse toggle, and
+`viewPactMobile`'s own `onTap` now delegates to this same implementation instead of keeping an
+independent copy that could quietly drift.
+
+New tests: `lib/wsTapSafe.test.mjs` (10 — real dispatched touch/click sequences against a minimal
+fake DOM, including the exact reported scroll-ends-on-the-button scenario, ghost-tap suppression,
+jitter tolerance, and that `viewPactMobile` now reuses the shared helper). Full suite: 2512 passing.
+
+**Deploy note: web-only (`app.js`) — no engine restart needed, a page reload picks it up.**
+
 ## [2.4.1] - 2026-12-01
 ### Fixed — a queued (orange) prompt that survived a reload in the durable outbox was invisible, not lost
 

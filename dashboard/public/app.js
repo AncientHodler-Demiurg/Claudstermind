@@ -10853,18 +10853,50 @@ function wsReplyCollapseInfo(text, limit) {
 function wsReplyExpandLabel(chars) { return "▾ Show full reply (" + Number(chars || 0).toLocaleString() + " characters)"; }
 const WS_REPLY_COLLAPSE_LABEL = "▴ Collapse reply";
 // ===== end WS REPLY COLLAPSE pure helper =====
+// ===== WS TAP SAFE — shared tap wiring (sliced for unit tests; see lib/wsTapSafe.test.mjs) =====
+// "I keep expanding it on mobile because I want to read it, it collapses back in and I can't read
+// it because it keeps collapsing." Root cause: the expand/collapse toggle only had a bare `click`
+// listener. Two DIFFERENT real touch issues both land on a `click`, and this button sat right in the
+// path of both: (a) a touch's SYNTHETIC click can fire a second time after a touchend already
+// handled the same tap — ghost-tap double-fire (README §9's own term, already fixed this way for
+// several other buttons in this file); (b) reading a long collapsed reply means SCROLLING the page
+// past it, and a finger that's panning/scrolling and happens to lift off while over the button still
+// synthesizes a click on plain mobile browsers — toggling it right back closed the instant you
+// scroll down to read what you just opened. Previously fixed ad hoc, once, as a LOCAL closure inside
+// viewPactMobile (`onTap`); promoted here into one shared implementation so this button (and any
+// future one) gets the same two fixes instead of a third, independent copy.
+function wsTapSafe(node, fn) {
+  let moved = false, x0 = 0, y0 = 0;
+  node.addEventListener("click", fn);
+  node.addEventListener("touchstart", (e) => {
+    moved = false;
+    const t = e.touches[0];
+    x0 = t ? t.clientX : 0; y0 = t ? t.clientY : 0;
+  }, { passive: true });
+  node.addEventListener("touchmove", (e) => {
+    const t = e.touches[0];
+    const x = t ? t.clientX : x0, y = t ? t.clientY : y0;
+    if (Math.abs(x - x0) > 8 || Math.abs(y - y0) > 8) moved = true;
+  }, { passive: true });
+  // A touch that moved was a scroll/drag, not a tap — fall through to native scroll, fire nothing (the
+  // browser's own synthetic click after a real scroll is already suppressed natively in that case). A
+  // STATIONARY touchend is a genuine tap: fire `fn` now and preventDefault so the synthetic click that
+  // would otherwise follow never fires it a second time.
+  node.addEventListener("touchend", (e) => { if (moved) return; e.preventDefault(); fn(e); });
+}
+// ===== end WS TAP SAFE =====
 /** Wire a collapse/expand toggle onto an already-rendered reply body when it's long enough to need
  *  one — shared DOM wiring for both workspaces, built on the pure decision above. `apply(collapsed)`
  *  is the one thing that differs between them (Core toggles a wrapper div; Pact toggles the body
- *  element itself), everything else — the threshold, the label, the click handling — is identical. */
+ *  element itself), everything else — the threshold, the label, the tap handling — is identical. */
 function wsReplyCollapseToggle(text, apply) {
   const info = wsReplyCollapseInfo(text);
   if (!info.collapse) return null;
   apply(true);
   const btn = el("button", { class: "ws-reply-expand", type: "button" }, [wsReplyExpandLabel(info.chars)]);
   let expanded = false;
-  btn.addEventListener("click", (e) => {
-    e.stopPropagation();
+  wsTapSafe(btn, (e) => {
+    if (e) e.stopPropagation();
     expanded = !expanded;
     apply(!expanded);
     btn.textContent = expanded ? WS_REPLY_COLLAPSE_LABEL : wsReplyExpandLabel(info.chars);
@@ -12742,18 +12774,13 @@ function viewPactMobile() {
   const openMenu = () => { renderMenu(); root.classList.add("pactm-open"); };
   const closeMenu = () => root.classList.remove("pactm-open");
   const toggleMenu = () => (root.classList.contains("pactm-open") ? closeMenu() : openMenu());
-  // README §9 — one tap handler that (a) kills the ghost-tap double-fire (a touch's synthetic click firing
-  // a SECOND time, which on a toggle re-closes it, and on a nav row lets the click fall THROUGH to whatever
-  // the swap revealed under the finger) and (b) ignores a scroll-then-release inside a scrollable list (so
-  // dragging the menu/sheet doesn't select the row you lifted off). preventDefault on a stationary touchend
-  // suppresses the synthetic click; a moved touch falls through to native scroll and fires nothing.
-  const onTap = (node, fn) => {
-    let moved = false, y0 = 0;
-    node.addEventListener("click", fn);
-    node.addEventListener("touchstart", (e) => { moved = false; y0 = e.touches[0] ? e.touches[0].clientY : 0; }, { passive: true });
-    node.addEventListener("touchmove", (e) => { const y = e.touches[0] ? e.touches[0].clientY : y0; if (Math.abs(y - y0) > 8) moved = true; }, { passive: true });
-    node.addEventListener("touchend", (e) => { if (moved) return; e.preventDefault(); fn(e); });
-  };
+  // README §9 — kills the ghost-tap double-fire (a touch's synthetic click firing a SECOND time,
+  // which on a toggle re-closes it, and on a nav row lets the click fall THROUGH to whatever the
+  // swap revealed under the finger) and ignores a scroll-then-release inside a scrollable list (so
+  // dragging the menu/sheet doesn't select the row you lifted off). Promoted to the shared
+  // `wsTapSafe` (see its own doc comment — this exact logic, now also backing wsReplyCollapseToggle)
+  // so this is one implementation, not two that could quietly drift apart.
+  const onTap = wsTapSafe;
   onTap(hb, toggleMenu);
   onTap(drawerX, closeMenu);
   onTap(backdrop, closeMenu);
