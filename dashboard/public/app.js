@@ -9824,7 +9824,7 @@ function pactChatRoute({ kind, sessionKey, data }) {
       // Compare PERSISTED counts, not raw lengths — local carries live-only tool/note/migration rows the
       // server transcript lacks, so raw length always looked "longer" and rejected the replace (see helper).
       const dec = (_w && _w.isBand) ? { replace: false, keepLive: false } : pactResyncDecision(pactPersistedCount(t.msgs), pactPersistedCount(incoming), d.status, d.live);
-      if (dec.replace) { t.msgs = pactPreserveElapsed(t.msgs, incoming); pactChatReinjectMigrations(t); pactChatHealWorktree(t); t._transcriptTruncated = !!d.transcriptTruncated; pactSetNumOffsets(t, d); }   // keep a live-stamped "Thought for …" the daemon hasn't persisted yet; re-add migration markers; recover a lost worktree binding; refresh P#/R# offsets
+      if (dec.replace) { const prevMsgs = t.msgs; t.msgs = pactPreserveElapsed(prevMsgs, incoming); wsPreserveExpanded(prevMsgs, t.msgs); pactChatReinjectMigrations(t); pactChatHealWorktree(t); t._transcriptTruncated = !!d.transcriptTruncated; pactSetNumOffsets(t, d); }   // keep a live-stamped "Thought for …" the daemon hasn't persisted yet, AND a reader's own "show full reply" choice (see wsPreserveExpanded); re-add migration markers; recover a lost worktree binding; refresh P#/R# offsets
       pactChatSetLoading(t, false);   // a resync also satisfies an in-flight load — drop the loader
       if (d.usage) t.usage = d.usage;
       if (d.status) t.status = d.status;
@@ -10888,21 +10888,53 @@ function wsTapSafe(node, fn) {
 /** Wire a collapse/expand toggle onto an already-rendered reply body when it's long enough to need
  *  one — shared DOM wiring for both workspaces, built on the pure decision above. `apply(collapsed)`
  *  is the one thing that differs between them (Core toggles a wrapper div; Pact toggles the body
- *  element itself), everything else — the threshold, the label, the tap handling — is identical. */
-function wsReplyCollapseToggle(text, apply) {
+ *  element itself), everything else — the threshold, the label, the tap handling — is identical.
+ *
+ *  `m`, when given, is the owning message object — the toggle reads its INITIAL state from `m._expanded`
+ *  (so a choice already carried across a resync — see wsPreserveExpanded below — shows correctly the
+ *  moment this node is (re)built) and writes back to it on every tap, so the choice has somewhere to
+ *  live that survives past this one closure. Without `m` (or for a fresh reply, where it's unset) this
+ *  behaves exactly as before: starts collapsed. */
+function wsReplyCollapseToggle(text, apply, m) {
   const info = wsReplyCollapseInfo(text);
   if (!info.collapse) return null;
-  apply(true);
-  const btn = el("button", { class: "ws-reply-expand", type: "button" }, [wsReplyExpandLabel(info.chars)]);
-  let expanded = false;
+  let expanded = !!(m && m._expanded);
+  apply(!expanded);
+  const btn = el("button", { class: "ws-reply-expand", type: "button" }, [expanded ? WS_REPLY_COLLAPSE_LABEL : wsReplyExpandLabel(info.chars)]);
   wsTapSafe(btn, (e) => {
     if (e) e.stopPropagation();
     expanded = !expanded;
+    if (m) m._expanded = expanded;
     apply(!expanded);
     btn.textContent = expanded ? WS_REPLY_COLLAPSE_LABEL : wsReplyExpandLabel(info.chars);
   });
   return btn;
 }
+// ===== WS PRESERVE EXPANDED — pure helper (sliced for unit tests; see lib/wsPreserveExpanded.test.mjs)
+// REGRESSION (live report): "I keep expanding it on mobile because I want to read it, it collapses
+// back in and I can't read it because it keeps collapsing" — even AFTER fixing the touch/scroll issue
+// (v2.4.2), it kept happening with no tap and no scroll at all. Root cause: a resync/reconnect — which
+// Core and Pact BOTH do routinely, including every few seconds via the self-heal timer on an active
+// tab — replaces the WHOLE message list with freshly-built objects straight from the persisted
+// transcript. Those fresh objects carry none of the previous ones' UI-only state, `_expanded`
+// included, so the very next self-heal tick after a reader expands a long reply silently rebuilds it
+// from a bare object and it reverts to collapsed — with nothing the reader did wrong, and often before
+// they've read more than a line of it. Matched by ordinal among ASSISTANT messages only (mirrors
+// pactPreserveElapsed's own established pattern — tool/user rows don't shift the mapping). Only ever
+// carries `true` forward, never backward: a reply the reader never expanded stays exactly as collapsed
+// as the server says it should be. Shared by Core and Pact — one implementation, not two that could
+// quietly disagree about what "assistant" means (Core's own rows use `kind` as well as `role`). */
+function wsPreserveExpanded(prevMsgs, incoming) {
+  if (!Array.isArray(prevMsgs) || !Array.isArray(incoming)) return incoming;
+  const isAsst = (m) => m && (m.role === "assistant" || m.kind === "assistant");
+  const prevA = prevMsgs.filter(isAsst);
+  const inA = incoming.filter(isAsst);
+  for (let i = 0; i < inA.length && i < prevA.length; i++) {
+    if (prevA[i]._expanded) inA[i]._expanded = true;
+  }
+  return incoming;
+}
+// ===== end WS PRESERVE EXPANDED pure helper =====
 function wsAttachCopyButtons(container) {
   if (!container || !container.querySelectorAll) return;
   container.querySelectorAll("pre").forEach((pre) => {
@@ -11195,7 +11227,7 @@ function pactChatMsgNode(m) {
     kids.push(body);
     // A genuine outlier (a full technical document pasted into the chat) collapses to a fixed height
     // with one click to see the rest — the full text is never lost, only out of the way by default.
-    const expandBtn = wsReplyCollapseToggle(m.text, (collapsed) => body.classList.toggle("ws-reply-collapsed", collapsed));
+    const expandBtn = wsReplyCollapseToggle(m.text, (collapsed) => body.classList.toggle("ws-reply-collapsed", collapsed), m);
     if (expandBtn) kids.push(expandBtn);
     const star = el("button", { class: "ws-bm-star" + (m._bookmarked ? " on" : ""), title: m._bookmarked ? "Bookmarked — click to remove" : "Bookmark this response" }, [m._bookmarked ? "★" : "☆"]);
     star.addEventListener("click", (e) => { e.stopPropagation(); pactChatToggleBookmark(m); });
@@ -14339,12 +14371,12 @@ function viewWorkspace() {
    *  always has — no wrapper div, no risk to any CSS that assumes a message's parts sit as plain
    *  siblings — so ordinary replies are byte-for-byte unaffected. Only past the threshold does this
    *  wrap the parts in one collapsible container and add the toggle. */
-  function wsRenderReplyBody(text) {
+  function wsRenderReplyBody(text, m) {
     const parts = renderAssistantText(text);
     const info = wsReplyCollapseInfo(text);
     if (!info.collapse) return parts;
     const wrap = el("div", { class: "ws-reply-body ws-reply-collapsed" }, parts);
-    const btn = wsReplyCollapseToggle(text, (collapsed) => wrap.classList.toggle("ws-reply-collapsed", collapsed));
+    const btn = wsReplyCollapseToggle(text, (collapsed) => wrap.classList.toggle("ws-reply-collapsed", collapsed), m);
     return [wrap, btn];
   }
   // Absolute prompt/response numbering (P#n / R#n), stamped on the transcript so a cached turn node keeps its
@@ -14559,7 +14591,7 @@ function viewWorkspace() {
          ⧉ 78 · ↩ 54 · ⤴ 30 · ★ 6. Keeping it identical is the point — this changes what SIZES the
          bubble, not what the corner looks like. */
       return line("ws-assistant", [wsMsgHead([wsNumBadge("R", m._rnum), wsKeyBadge(m.keyName)], [copyBtn, replyBtn, wsShareBtn(m.text), star]),
-        ...wsRenderReplyBody(m.text), wsWhenChip(m.at)]);
+        ...wsRenderReplyBody(m.text, m), wsWhenChip(m.at)]);
     }
     if (m.kind === "tool_use") return line("ws-tool", [el("i", { class: "ti ti-tool" }, []), " ", (m.tools || []).map((t) => t.name).join(", ")]);
     if (m.kind === "tool_result") {
@@ -16995,7 +17027,13 @@ function viewWorkspace() {
           // Exocortex window model first — see the `transcript` branch above for why a BAND takes
           // over the rows while a tail/full reply does not.
           const _w = exoAbsorbWindow(p, data);
+          const prevMsgsForExpand = p.transcript;
           if (Array.isArray(data.transcript)) { p.transcript = wsBackfillTurnWorkspace((_w && _w.isBand ? _w.rows : data.transcript), data.workspaceId || wsWorkspaceId(p.repo, p.worktree, wsPaneSlot(p))); p._transcriptTruncated = _w && _w.isBand ? _w.truncated : !!data.transcriptTruncated; p._promptOffset = (_w && _w.isBand ? _w.promptOffset : data.promptOffset) || 0; p._responseOffset = (_w && _w.isBand ? _w.responseOffset : data.responseOffset) || 0;
+            // An ordinary catch-up resync (NOT a deliberate history-band jump) replaces the whole
+            // transcript with freshly-built objects — carry a reader's "show full reply" choice
+            // across it (see wsPreserveExpanded's own doc comment). A self-heal resync fires every
+            // few seconds on an active pane; without this, expanding a long reply never sticks.
+            if (!(_w && _w.isBand)) wsPreserveExpanded(prevMsgsForExpand, p.transcript);
             // Initial load (this pane was empty until now — the app-open path fills it via resync on `hello`,
             // AFTER the grid was built): land at the bottom (latest), not scrolled up at the top.
             if (prevLen === 0 && p.transcript.length > 0 && !(_w && _w.isBand)) p._scrollBottomNext = true;

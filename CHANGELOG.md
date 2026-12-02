@@ -4,6 +4,36 @@ All notable changes to Claudstermind. The newest version's number must match
 `package.json` (`changelog-version.test.mjs` enforces it — a bump can't merge undocumented).
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions are semver.
 
+## [2.4.3] - 2026-12-02
+### Fixed — follow-up: the expand toggle STILL re-collapsed, with no tap and no scroll at all
+
+*"Still collapses when it shouldnt."* — immediate follow-up after 2.4.2 shipped the touch/scroll fix.
+It wasn't enough: the real, bigger cause was elsewhere.
+
+**Root cause:** an ORDINARY catch-up resync — which both Core and Pact do routinely, including every
+few seconds via the self-heal timer on an actively-viewed pane/tab — replaces the WHOLE message list
+with freshly-built objects straight from the persisted transcript. Those fresh objects carry none of
+the previous ones' UI-only state: `_expanded` wasn't even stored anywhere except a closure-local
+variable inside the toggle button's own click handler, so every resync silently discarded it,
+re-rendering the reply collapsed. No tap needed, no scroll needed — just time passing while the reply
+happened to be open.
+
+**Fix, in two parts:**
+1. `wsReplyCollapseToggle` now takes the owning message object and persists the choice onto
+   `m._expanded` — somewhere that survives past one render's closure — instead of a local variable
+   that dies the moment the node is rebuilt.
+2. A new shared `wsPreserveExpanded(prevMsgs, incoming)` carries `_expanded` forward across an
+   ordinary resync replace (by ordinal position among assistant messages, mirroring the existing
+   `pactPreserveElapsed`'s own pattern for the "Thought for …" duration) — wired into BOTH Core's and
+   Pact's resync handlers, but deliberately NOT into either workspace's deliberate history-band-jump
+   path (jumping to a different window of history is supposed to start fresh).
+
+New tests: `lib/wsPreserveExpanded.test.mjs` (10) plus 3 more in `lib/wsTapSafe.test.mjs` covering the
+new `m`-based read/write; `lib/wsReplyCollapse.test.mjs`'s two pre-existing wiring checks updated for
+the new call signature. Full suite: 2525 passing.
+
+**Deploy note: web-only (`app.js`) — no engine restart needed, a page reload picks it up.**
+
 ## [2.4.2] - 2026-12-02
 ### Fixed — a long reply's "Show full reply" toggle re-collapsed itself on mobile
 
