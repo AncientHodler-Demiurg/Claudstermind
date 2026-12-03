@@ -3996,76 +3996,20 @@ function pactOutboxFlush() {
     pactChatDispatch(t, e.text, e.images || []);   // re-adds itself to the outbox if it fails again
   }
 }
-/** WHICH QUEUED ITEMS STILL NEED A DURABLE BACKUP, AND WHICH BACKUPS A DRAINED QUEUE MUST RETIRE.
- *
- *  Pure so the "back up once, purge on drain" rule is testable without PACT_CHAT/localStorage/a DOM.
- *  pactQueueNeedingBackup skips anything already tagged `_outboxId` — repeated backgrounding (alt-tab
- *  back and forth) must not pile up duplicate copies of the same still-pending message. pactQueueOutboxIds
- *  is the other half: once the LIVE queue actually handles an item (sends it, or you delete it with the
- *  ×), its backup is dead weight that must be purged, or it would fire AGAIN later from the outbox —
- *  the exact "why was this sent multiple times" shape already fixed once in Core (wsQueueSet's comment). */
-function pactQueueNeedingBackup(queue) { return (Array.isArray(queue) ? queue : []).filter((q) => q && !q._outboxId); }
-function pactQueueOutboxIds(queue) { return (Array.isArray(queue) ? queue : []).map((q) => q && q._outboxId).filter(Boolean); }
-/** MIRROR THE QUEUE TO DURABLE STORAGE — NEVER CLEAR IT.
- *
- *  "I sent a prompt, it showed as an orange bubble, I switched to another browser tab (didn't close
- *  it), came back minutes later and the bubble was gone." It hadn't sent — it hadn't gone anywhere.
- *  This used to NULL `t._queue` the moment it backed the message up, on the reasoning that unload was
- *  imminent. But `visibilitychange → hidden` fires on an ordinary tab switch, which is not an unload at
- *  all — the tab, and its in-memory queue, were never going anywhere. Nulling it anyway meant the ONLY
- *  thing the orange bubble ever rendered from (see the `t._queue` render block) went blank the instant
- *  you looked away, and stayed blank until the turn happened to finish. Worse: `pactAutoPending` also
- *  reads `t._queue` to decide whether auto-continue may fire another round — with it wiped, a hidden
- *  tab could look like nothing was queued and stack a second prompt on top of one still genuinely
- *  waiting.
- *
- *  So this now COPIES into the outbox (for the real hazard this exists for — a mobile OS killing a
- *  backgrounded tab with no unload event at all) and leaves `t._queue` exactly as it was. The tab
- *  keeps rendering, keeps counting as pending, and keeps draining itself normally when the turn ends;
- *  `pactChatDrainQueue`/`pactChatUnqueue` purge the now-redundant backup the moment the live queue
- *  actually handles that item, so the outbox's independent flush (on `hello`/turn-end) can never
- *  ALSO resend it. */
-function pactOutboxAbsorbQueues() {
-  if (!PACT_CHAT) return;
-  for (const t of PACT_CHAT.tabs) {
-    if (t.key && t._queue && t._queue.length) { for (const q of pactQueueNeedingBackup(t._queue)) q._outboxId = pactOutboxAdd(t.key, q.text, q.images); }
-  }
-}
-/** Turn an outbox entry back into a live queue item — the SAME shape pactChatDispatch's own queuing
- *  path pushes (`{ text, images, at }`), carrying the entry's existing `_outboxId` so draining/removing
- *  it purges that one real backup rather than writing a redundant new one on the next absorb. Pure. */
-function pactOutboxEntryToQueueItem(e) {
-  return { text: e.text, images: e.images || [], at: e.ts || Date.now(), _outboxId: e.id };
-}
-/** Every outbox entry that belongs to tab `key` — pure (no localStorage access itself; the caller
- *  loads the list once for every tab). */
-function pactOutboxEntriesForKey(outbox, key) {
-  return (Array.isArray(outbox) ? outbox : []).filter((e) => e && e.sessionKey === key);
-}
-/** REGRESSION (live report): "ive sent a prompt, appearing with orange, then when i reload the
- *  website, it looks like this... why the fuck has my prompt been deleted?" It hadn't been —
- *  pactOutboxAbsorbQueues already backs a queued message up to durable storage before any unload,
- *  including a reload's own `pagehide`. But nothing ever read that backup back INTO `t._queue` on the
- *  way back in, and the orange bubble renders ONLY from `t._queue` (a fresh reload starts with none) —
- *  so the message sat safely in the outbox, genuinely never lost, while looking exactly like it had
- *  been. Worst when the turn it's waiting on is STILL busy after the reload (the live report's own
- *  case, a turn still "thinking") — `pactOutboxFlush` deliberately skips a busy tab rather than
- *  interleave into a running turn, so there was nothing to even trigger a resend and show the message
- *  existed at all. Called once restore knows the real tabs/keys; re-queues anything still pending —
- *  it then drains/purges exactly like any other queued item already does. Idempotent (skips an
- *  `_outboxId` the tab's queue already carries), so a repeated restore call never duplicates a bubble. */
-function pactRehydrateQueuesFromOutbox() {
-  if (!PACT_CHAT) return;
-  const outbox = pactOutboxLoad();
-  if (!outbox.length) return;
-  for (const t of PACT_CHAT.tabs) {
-    if (!t.key) continue;
-    const have = new Set((t._queue || []).map((q) => q && q._outboxId).filter(Boolean));
-    const mine = pactOutboxEntriesForKey(outbox, t.key).filter((e) => !have.has(e.id));
-    if (!mine.length) continue;
-    t._queue = [...(t._queue || []), ...mine.map(pactOutboxEntryToQueueItem)];
-  }
-}
+// RETIRED, server-side prompt mempool (v2.4.4): a message typed while a turn was in flight used to
+// be backed up here — a per-device localStorage copy of `t._queue` — purely so it would survive a
+// reload/backgrounded-tab-kill on the ONE browser that happened to send it. Reported live: queued a
+// message (with an attached image) on one computer, the turn finished while that computer was away,
+// and nothing ever sent — the backup only ever helped the SAME device come back to find its own
+// backup; it did nothing for a second device, or a round that finishes while every device is away.
+// `s._queue` on the live ClaudeSession (see lib/workspace.mjs) is now that durable store instead —
+// captured by the ENGINE the instant it arrives, broadcast to every connected device (`queued`/
+// `queueUpdated`/`queueDrained` events, see pactChatRoute) and drained by the engine itself once the
+// turn ends. `t._queue` is now purely a client-side MIRROR of the server's own queue, kept in sync by
+// those events plus `resync`/`state`'s own `queue` field — nothing here needs a local backup anymore.
+// pactOutboxAdd/Remove/Load/Flush below are UNCHANGED and still do their original, narrower job: a
+// message that never reached the engine at all (offline, or a lapsed login) — a real transport
+// failure, not "a turn was already running".
 // ===== end PACT CHAT OUTBOX =====
 // ===== CORE MULTI-CHAT — pure conversation-slot helpers (sliced for unit tests; see lib/coreMultiChat.test.mjs)
 // Off by default (round 33 design: one repository usually means one thread, and tabs nobody asked for
@@ -8632,10 +8576,10 @@ async function pactRestoreState() {
   // treated as "foreign" by some OTHER device's guard (knownKeys only protects tabs the SERVER already
   // has that WE are about to omit; it never affects tabs we already hold).
   try { for (const t of (PACT_CHAT && PACT_CHAT.tabs) || []) if (t.key) PACT_IDE_KNOWN_KEYS.add(t.key); } catch {}
-  // A message backed up to the durable outbox before this reload (see pactOutboxAbsorbQueues) must
-  // show as the SAME orange "queued" bubble it always was, not just silently sit invisible in
-  // localStorage until it happens to flush — see pactRehydrateQueuesFromOutbox's own doc comment.
-  try { pactRehydrateQueuesFromOutbox(); pactChatRender(); } catch {}
+  // A queued (orange) message no longer needs rehydrating from a local backup on reload — the
+  // server's own mempool is the authoritative source now; the first `resync`/`state` frame for
+  // each tab (already in flight by this point) adopts its `queue` field directly (see
+  // pactChatRoute). Nothing to do here.
   PACT_RESTORE_STATE = "ok";
   PACT_STATE_READY = true;   // from here on, user changes persist — only AFTER a confirmed load, never after a failure
 }
@@ -9353,16 +9297,15 @@ function pactChatInit(host) {
   // so a prompt typed right before reloading isn't lost. Registered once.
   if (!PACT_UNLOAD_HOOKED) {
     PACT_UNLOAD_HOOKED = true;
-    // Fold queued (orange) messages into the durable outbox on ANY unload — including a bfcache pagehide
-    // (e.persisted === true), which the old `if (!e.persisted)` guard skipped, silently losing the bubble on a
-    // mobile back/forward or backgrounded reload. Absorbing is idempotent (it nulls _queue after moving), so
-    // it's safe on a bfcache save that later restores. A visibilitychange→hidden pass adds a second safety net
-    // for browsers that skip pagehide. This is the "orange bubble lost on refresh" fix.
+    // A queued (orange) message no longer needs folding into a durable local backup on unload — the
+    // server's own mempool (see lib/workspace.mjs `_queue`) already holds it durably, for every
+    // device, the instant it's sent (see pactChatRoute's "queued" case). This handler now only
+    // persists the ordinary tab/transcript cache.
     const persist = () => {
       // The transcript cache is written here too: a reload or a closed app is precisely the cold
       // start it exists to remove, and it is the one moment we know is coming.
       pactCacheTabs();
-      if (PACT_STATE_READY) { pactOutboxAbsorbQueues(); pactStateFlush(true); }
+      if (PACT_STATE_READY) pactStateFlush(true);
     };
     window.addEventListener("pagehide", persist);
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") persist(); });
@@ -9761,7 +9704,7 @@ function pactChatRoute({ kind, sessionKey, data }) {
   }
   const t = sessionKey ? pactChatByKey(sessionKey) : null;
   if (!t) return;
-  if (kind === "state") { if (data && data.session) { if (data.session.auto) pactAdoptAuto(t, data.session.auto); if (data.session.status) t.status = data.session.status; if (data.session.usage) t.usage = data.session.usage; if ("keyName" in data.session) t.keyName = data.session.keyName; exoNoteAgents(t, data.session, Date.now()); pactAdoptServerClock(t, data.session); pactChatMarkTurnBusy(t); pactChatPaint(t);
+  if (kind === "state") { if (data && data.session) { if (data.session.auto) pactAdoptAuto(t, data.session.auto); if (data.session.status) t.status = data.session.status; if (data.session.usage) t.usage = data.session.usage; if ("keyName" in data.session) t.keyName = data.session.keyName; if (Array.isArray(data.session.queue)) t._queue = data.session.queue; /* mempool: a reconnecting/second device adopts the SAME pending-while-busy messages, see sessionSummary */ exoNoteAgents(t, data.session, Date.now()); pactAdoptServerClock(t, data.session); pactChatMarkTurnBusy(t); pactChatPaint(t);
     /* AND RELEASE ANYTHING THAT WAS WAITING ON THAT STATUS. This frame is what the 4s self-heal
        fetches to recover a tab stuck on "Working…" — it is the moment the client learns the turn
        actually ended. Adopting the status without draining left the queued prompt sitting there,
@@ -9828,6 +9771,7 @@ function pactChatRoute({ kind, sessionKey, data }) {
       pactChatSetLoading(t, false);   // a resync also satisfies an in-flight load — drop the loader
       if (d.usage) t.usage = d.usage;
       if (d.status) t.status = d.status;
+      if (Array.isArray(d.queue)) t._queue = d.queue;   // mempool: catch-up adopts the SAME pending-while-busy messages every connected device already sees (see _liveOrSavedState)
       pactAdoptServerClock(t, d);   // adopt the server's REAL turn start + last-activity so the timer/stall don't restart from zero
       pactChatMarkTurnBusy(t);   // restored mid-turn (e.g. after reload) → show the timer here too
       if (!dec.keepLive) t.live = "";
@@ -9949,13 +9893,46 @@ function pactChatRoute({ kind, sessionKey, data }) {
       if (t._wrapDialog) t._wrapDialog.close();
       pactChatFlashNote(d.ok ? "⟳ Wrapped to a fresh context window" : "Could not wrap — " + (d.reason || "unknown reason"));
       return;
-    // A prompt sent while this session was still finishing its current turn is refused with `busy`
-    // (see lib/workspace.mjs's single-writer turn lock). Normally pactChatSend already queues a
-    // mid-turn message rather than POSTing it, so this only fires on a genuine race — a turn started
-    // between our busy check and the server receiving the POST. Re-queue the just-sent prompt (with
-    // its images) exactly as if pactChatSend had seen the turn coming; drainQueue releases it when the
-    // running turn ends. Keep the spinner (a turn IS running) — don't reset to idle, or nothing would
-    // drain the re-queued message.
+    // SERVER-SIDE PROMPT MEMPOOL (see lib/workspace.mjs `_prompt`'s busy branch): a message sent
+    // while this session is mid-turn is now CAPTURED by the engine itself — not refused — and
+    // broadcast to every connected device so the pending/orange bubble shows up everywhere, not only
+    // on whichever browser happened to send it. `t._queue` is now purely a MIRROR of the server's
+    // own `s._queue` (see sanitizeQueueItem); nothing client-side drains or dispatches it anymore —
+    // pactChatDrainQueue is a now-inert no-op kept only for its many defensive call sites.
+    case "queued": {
+      t.live = "";
+      if (!pactChatBusy(t)) t.status = "deepwork";   // the server just proved a turn IS running even if this client hadn't noticed yet
+      // Retract OUR OWN optimistic "sent" bubble for this exact item — it must show once, as the
+      // pending bubble below (rendered from t._queue), never twice. Every OTHER connected device has
+      // no matching `_optimisticUserMsg` for this item and simply adopts the queue as-is.
+      if (t._optimisticUserMsg && d.item && d.item.by === PACT_CHAT.conn.id) {
+        t.msgs = t.msgs.filter((m) => m !== t._optimisticUserMsg);
+        if (t._optimisticFirst) t.started = false;
+        t._optimisticUserMsg = null; t._optimisticFirst = false;
+      }
+      t._queue = Array.isArray(d.queue) ? d.queue : [];
+      t._pendingText = null; t._pendingImages = null;
+      t._forceBottom = true;
+      pactChatPaint(t);
+      return;
+    }
+    // The × button (ours or another device's) actually removed one, or an id landed late and no-oped
+    // — either way adopt the server's authoritative remainder (see WorkspaceManager._unqueue).
+    case "queueUpdated":
+      t._queue = Array.isArray(d.queue) ? d.queue : [];
+      pactChatPaint(t);
+      return;
+    // The queue just became the session's own next real turn (see _drainQueue/_sendIntoSession) —
+    // its "user" echo arrives as its own separate event right behind this one and renders as an
+    // ordinary sent bubble; just drop the now-stale pending rows (by id, in case a late arrival
+    // raced a fresher queue state).
+    case "queueDrained":
+      t._queue = (t._queue || []).filter((q) => !(Array.isArray(d.ids) && d.ids.includes(q.id)));
+      pactChatPaint(t);
+      return;
+    // LEGACY/DEFENSIVE — no current server version sends this anymore (see above); kept only so an
+    // old engine mid-deploy, or any future regression, degrades into the pre-mempool behavior rather
+    // than a silently-dropped prompt.
     case "busy":
       t.live = "";
       // A `busy` refusal PROVES the session is mid-round even though the visible turn may have looked done
@@ -10156,6 +10133,9 @@ function pactChatSyncConvoDots() {
 // concatenated in the order they were typed and capped at `imgCap` (the same per-message image limit
 // a single send respects). `overflow` flags that images past the cap were dropped, so the caller can
 // warn. Pure — no DOM, no module state — so a unit test can exercise the merge without booting the page.
+// NOT CALLED from pactChatDrainQueue anymore as of the server-side prompt mempool — the ENGINE now
+// does this exact merge itself (see lib/workspace.mjs mergeQueuedTurns, same "\n\n" join). Kept, with
+// its test, as the documented spec that merge contract mirrors on both sides of the wire.
 function pactMergeQueued(items, imgCap) {
   const list = Array.isArray(items) ? items : [];
   const text = list.map((i) => (i && i.text) || "").join("\n\n");
@@ -10476,19 +10456,12 @@ function pactChatSend(t) {
   t.attachedImages = [];
   if (ta) { ta.value = ""; ta.style.height = ""; ta.style.overflowY = "hidden"; pactChatAutosize(ta); }
   t.draft = "";   // the draft was just sent/queued — clear it so a reload doesn't resurrect it
-  // While a turn is already running, don't POST (the server would refuse it with `busy` anyway) —
-  // queue it locally instead: shown as its own dim pending bubble, sent automatically the instant the
-  // current turn finishes (pactChatDrainQueue). Mirrors typing ahead in Claude's own desktop app, and
-  // the Core cockpit's send()/drainQueue().
-  if (pactChatBusy(t)) {
-    t._queue = t._queue || [];
-    t._queue.push({ text, images: attachedImages, at: Date.now() });
-    pactChatRender();   // reflect the cleared compose/attachment preview (also repaints the conversation)
-    t._forceBottom = true;
-    pactChatPaint(t);    // show the queued bubble at the tail
-    pactStateSave();
-    return;
-  }
+  // ALWAYS dispatch — even mid-turn. The server itself now captures a mid-turn send into its own
+  // mempool (see lib/workspace.mjs `_prompt`'s busy branch) and broadcasts it straight back as the
+  // dim pending bubble (pactChatRoute's "queued" case adopts the server's authoritative `t._queue`)
+  // instead of refusing it — there is no local busy pre-check left to make here. Mirrors typing
+  // ahead in Claude's own desktop app, and the Core cockpit's send()/drainQueue(), but now backed by
+  // the engine rather than whichever one browser happened to be the one that sent it.
   t._autoCount = 0; t._autoCap = PACT_AUTO_CAP; t._suggestDismissed = false;   // a HUMAN prompt resets the auto-continue loop (+ ceiling) + un-dismisses
   pactChatDispatch(t, text, attachedImages);
 }
@@ -10784,33 +10757,26 @@ function pactChatUpdateSuggest(t) {
   if (whyEl) parts.push(whyEl);   // idle + paused (cap / composing): say so, never fail silently
   box.replaceChildren(...parts);
 }
-// The moment the tab genuinely stops being busy (its turn-end `result`, or any other idle transition),
-// release whatever queued while it was working — MERGED into ONE prompt (Core drainQueue parity), not
-// fired as N separate turns. Draining one-at-a-time would answer each queued message in isolation,
-// missing the context the later ones added. `t._draining` guards against a re-entrant route/paint
-// draining the same queue twice.
-// Remove one message still sitting in the queue (mis-sent / no longer wanted) before it's dispatched.
+// Remove one message still sitting in the mempool (mis-sent / no longer wanted) before it's
+// dispatched. The server is now AUTHORITATIVE (see WorkspaceManager._unqueue) — this drops it from
+// the local mirror immediately for a snappy ×, then tells the engine; its own "queueUpdated"
+// broadcast reconciles every connected device a moment later, idempotently, so a race here (another
+// device deleting the same item, or the turn draining it first) can't leave anyone's view wrong.
 function pactChatUnqueue(t, q) {
-  if (!t || !t._queue) return;
-  if (q && q._outboxId) pactOutboxRemove(q._outboxId);   // it may have been backed up (see pactOutboxAbsorbQueues) — a removed queue item must not resurface from there later
-  t._queue = t._queue.filter((x) => x !== q);
+  if (!t || !q) return;
+  t._queue = (t._queue || []).filter((x) => x !== q);
   if (!t._queue.length) t._queue = null;
   pactChatPaint(t);
+  if (t.key && q.id) wsPost("control", { action: "unqueue", args: { sessionKey: t.key, id: q.id } });
 }
-function pactChatDrainQueue(t) {
-  if (!t || pactChatBusy(t) || !t._queue || !t._queue.length || t._draining) return;
-  t._draining = true;
-  try {
-    const items = t._queue;
-    t._queue = null;
-    for (const id of pactQueueOutboxIds(items)) pactOutboxRemove(id);   // the live queue is handling these now — an outbox backup left behind would fire again on the next flush
-    const merged = pactMergeQueued(items, WS_IMG_MAX_COUNT);
-    if (merged.overflow) t.msgs.push({ kind: "note", text: `⚠ Only the first ${WS_IMG_MAX_COUNT} images across your queued messages were sent — Claude's own per-message limit.` });
-    pactChatDispatch(t, merged.text, merged.images);
-  } finally {
-    t._draining = false;
-  }
-}
+// NO-OP, as of the server-side prompt mempool (see lib/workspace.mjs `_drainQueue`): the ENGINE
+// itself now dispatches whatever queued the instant a turn ends — merged into one prompt exactly as
+// this used to (see mergeQueuedTurns), but as the engine's own next turn rather than something any
+// particular browser has to be alive to trigger (the "queueDrained" + the merged turn's own "user"
+// event, both handled in pactChatRoute, are what actually clear `t._queue` and show the reply).
+// Kept only because every "a turn just ended" handler above already calls it defensively — safe to
+// leave wired, since it does nothing now.
+function pactChatDrainQueue(_t) {}
 function pactChatDecide(t, decision) {
   if (!t || !t.perm) return;
   wsPost("permission", { requestId: t.perm.requestId, decision });
@@ -11482,10 +11448,14 @@ function pactChatPaint(t) {
   if (t.live) nodes.push(el("div", { class: "pc-msg pc-asst pc-live msg --a --live" }, [el("div", { class: "pc-asst-body" }, [wsLiveCounterText(t.live)]), el("div", { class: "pc-live-meta" }, ["▍ ", timerSpan()])]));
   else if (t.status === "thinking" || t.status === "deepwork") nodes.push(el("div", { class: "pc-think" }, [(t.status === "deepwork" ? "🔴 still producing… " : "● thinking… "), timerSpan()]));
   // Queued messages — typed while the agent was mid-turn, held (not yet sent) until this turn
-  // finishes (see pactChatSend/pactChatDrainQueue). Rendered AFTER the live/thinking indicator, in a
-  // dim pending style, in the order they'll be sent; drainQueue merges several into ONE prompt, so the
-  // tag says so when more than one is waiting. Images ride as raw local dataUrls (same bytes the real
-  // send will carry) since they aren't uploaded yet. Mirrors the Core cockpit's .ws-queued nodes.
+  // finishes. As of the server-side prompt mempool (see lib/workspace.mjs _prompt/_drainQueue),
+  // `t._queue` is a MIRROR of the engine's own `s._queue` — identical on every connected device, and
+  // still there even if the device that originally sent it is long gone (see pactChatRoute's
+  // "queued"/"queueUpdated" cases). Rendered AFTER the live/thinking indicator, in a dim pending
+  // style, in the order they'll be sent; the engine merges several into ONE prompt when it drains, so
+  // the tag says so when more than one is waiting. Images are already durably SAVED (see
+  // sanitizeQueueItem) — rendered via the same /api/workspace/image path a persisted turn's images
+  // use, never raw local bytes.
   if (t._queue && t._queue.length) {
     const many = t._queue.length > 1;
     const tag = many
@@ -11497,7 +11467,7 @@ function pactChatPaint(t) {
       // A × to delete this queued message before it sends — for a mis-sent / no-longer-wanted one.
       const del = el("button", { class: "pc-queued-x", type: "button", title: "Remove this queued message" }, ["×"]);
       del.addEventListener("click", (e) => { e.stopPropagation(); pactChatUnqueue(t, q); });
-      if (q.images && q.images.length) kids.push(el("div", { class: "pc-user-images msgimgs" }, q.images.map((img) => el("img", { class: "pc-user-image", src: img.dataUrl, alt: "attached image (queued)" }, []))));
+      if (q.images && q.images.length) kids.push(el("div", { class: "pc-user-images msgimgs" }, q.images.map((img) => el("img", { class: "pc-user-image", src: img.dataUrl || (img.path ? `/api/workspace/image?workspaceId=${encodeURIComponent(PACT_WORKSPACE_ID)}&path=${encodeURIComponent(img.path)}` : ""), alt: "attached image (queued)" }, []))));
       // A queued bubble is a bubble: it carries when YOU wrote it, not when it eventually goes out.
       kids.push(del, q.text, el("span", { class: "pc-queued-tag qtag" }, [tag]), wsWhenChip(q.at));
       nodes.push(el("div", { class: cls }, kids));

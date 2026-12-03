@@ -4,6 +4,76 @@ All notable changes to Claudstermind. The newest version's number must match
 `package.json` (`changelog-version.test.mjs` enforces it — a bump can't merge undocumented).
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions are semver.
 
+## [2.4.4] - 2026-12-03
+### Added — the "queued while busy" message is now captured server-side (a mempool), not lost to a browser going offline
+
+*"I've added a message in the pact master chat, regarding the evict Jason how it's not working. It
+was orange meaning a round was already in flow. That was on home computer. Now I'm at work, that
+round is done, but the orange message didn't went through, I don't see it on mobile as having been
+through, which it should have... I just updated the claudster mind, pushed the update to the latest
+version and perhaps the UI home is now stale and won't push it through."* — followed immediately by:
+*"The this is a flaw, orange or red messages must be captured and already sent to claudstermind not
+kept in the browser local history, and kept in a cache pool for messages. When the turn ends
+claudstermind run it itself, as the me pool of crypto. From there it is handled, with the normal
+handlers delete, etc whatever buttons we have for them. Can we make it this way, it's so fucking
+annoying missing messages like this."*
+
+**Root cause:** a message typed while a turn was still running ("busy") was never sent to the engine
+at all — it lived ONLY as a JS array on the one browser that typed it, with a localStorage backup for
+that SAME browser's own reload/background-kill. The server replied `busy` and dropped the prompt
+entirely, trusting that exact browser to resend it once the turn ended. Any gap — that computer going
+to sleep, being closed, or (as reported) simply being a different device by the time the round
+finished — meant the message never sent, with no error, no trace, and nothing on any OTHER device to
+show it had ever existed. Confirmed directly against the session's own transcript on disk: no trace
+of the reported message at all.
+
+**Fix — the prompt mempool, server-side:** `WorkspaceManager._prompt`'s single-writer turn lock no
+longer refuses a mid-turn send with `busy`. It now CAPTURES it onto the live session (`s._queue`,
+images saved to disk immediately, same as any accepted prompt), broadcasts it to **every connected
+device** as a `queued` event (so the pending/orange bubble shows up everywhere, not just on the
+sender), and — the moment the running turn's own `result` lands — the ENGINE ITSELF drains the queue
+(`_drainQueue`), merging everything queued into ONE prompt exactly as the client used to, and
+dispatches it as the session's own next turn. No particular browser needs to be alive for any of
+this: `resync`/`state` carry the SAME authoritative `queue` so a reconnecting device, or a second
+device entirely, sees exactly what's pending. A new `unqueue` control action (`WorkspaceManager._unqueue`)
+makes the existing × "remove this queued message" button a real server round-trip instead of a
+local-only splice, broadcasting `queueUpdated` so every device's view stays in sync.
+
+Caught mid-build by the project's own test-first discipline, not assumed away: a deliberately
+constructed two-gate test found that `s.status` does NOT flip back to `"thinking"` synchronously when
+a drain fires (only once the session's own input generator resumes, a tick later) — which would have
+let the pre-existing `_closeWhenIdle` teardown race a drain and tear the session down the instant it
+started a new turn. Fixed with a `justDrained` flag threaded through `_onEvent`.
+
+Pact's client (`app.js`) is rewired to match: `pactChatSend` no longer pre-checks busy and queues
+locally — it always dispatches, and the server decides. `pactChatRoute` adopts the server's
+authoritative queue via three new events (`queued`, `queueUpdated`, `queueDrained`) plus the `queue`
+field now carried on `resync`/`state`. The entire per-device localStorage backup for a QUEUED message
+(`pactOutboxAbsorbQueues`, `pactRehydrateQueuesFromOutbox`, and friends) is retired outright — it only
+ever protected the one browser that made the backup, which is the exact architecture this fixes. The
+ordinary send-FAILURE outbox (a message that never reached the engine at all — offline, or a lapsed
+login) is untouched; that is a genuinely different problem and still needs a local retry.
+
+**Scoped out, as a known follow-up:** Core's cockpit has its own, separate, parallel client-side
+queue (`p._queue`, `drainQueue(p)`, `wsQueueSet`) that was never touched by this change. The
+server-side mempool already protects Core's messages too (it shares the exact same
+`WorkspaceManager._prompt`/turn-lock engine as Pact — confirmed by reading the code, not assumed) —
+but Core's own client UI still runs the old local-queue model today, and would still show the
+ORIGINAL symptom (an orange bubble that only ever lived in one browser) until it gets the same rewire.
+
+New/updated tests: `lib/workspace.test.mjs` (+9, including an end-to-end regression quoting the
+user's own report, multi-item merge-into-one-turn, immediate image-save, unqueue cancel +
+idempotent-no-op, the `MAX_QUEUE_PER_SESSION` cap, `sessionSummary`/`resync` carrying the queue,
+key-retry-vs-drain precedence, and the `justDrained`/`_closeWhenIdle` race); rewrote
+`lib/localRemoteUnification.integration.test.mjs`'s one test end-to-end for the new
+queued→queueDrained→turn sequence across both sinks; rewrote `lib/pactOutboxBackup.test.mjs` to pin
+the retirement and the new wiring instead of the old local-backup behavior. Full suite: 2529 passing.
+
+**Deploy note: this touches BOTH the engine (`lib/workspace.mjs`, `lib/protocol.mjs` — needs
+`claudstermind-sessiond` restarted) AND the web (`dashboard/public/app.js` — a page reload picks it
+up; no `dashboard/server.mjs` changes were needed, its existing generic `POST /api/workspace/:action`
+route already forwards both `prompt` and the new `unqueue` control action unchanged).**
+
 ## [2.4.3] - 2026-12-02
 ### Fixed — follow-up: the expand toggle STILL re-collapsed, with no tap and no scroll at all
 
