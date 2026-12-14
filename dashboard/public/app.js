@@ -9892,13 +9892,62 @@ function pactChatBusy(t) { return !!t && (t.status === "thinking" || t.status ==
 //   • deep work   → red    (the SDK is still producing after the visible turn ended)
 // Loading state for a tab whose transcript is being fetched (page load / history resume). Drives the chat-box
 // loader so a big/tunnelled conversation shows "loading…" instead of a blank box for the seconds it takes to
-// arrive. Self-clears after a timeout so a dropped/errored reply never wedges the loader up forever.
+// arrive.
+//
+// REGRESSION, reported live: after a deploy (the engine/web restart that implies), the Pact workspace sat on
+// a BLANK screen — no loader, no messages — "after a couple of minutes still nothing... give me feedback what
+// the fuck is going on." Root cause: this used to silently FLIP `_loading` to false after a flat 12s timeout,
+// whether or not the data had actually arrived — so a load that took longer than 12s (exactly what a deploy's
+// restart/reconnect causes: the resync REQUEST is a plain POST that succeeds instantly, but its REPLY rides
+// the separate SSE stream, which can still be re-establishing) silently reverted to the GENERIC "ask the
+// agent..." empty-conversation hint below — indistinguishable from a brand-new, genuinely empty chat. The
+// loader didn't just fail to help; it actively lied once it gave up.
+//
+// Fix: never silently give up. Past 12s, ESCALATE the message (pactLoadingView's `timedOut` branch) instead
+// of hiding it, and nudge a fresh resync (pactChatRetryLoad) — the original ask may have been accepted by the
+// server but lost its reply to exactly the kind of stream hiccup a deploy causes. Keeps re-checking/re-asking
+// every 12s for as long as `_loading` stays true, which only two things can end: the real data arriving
+// (every genuine completion path already calls `pactChatSetLoading(t, false)`), or an explicit server ERROR
+// (which also already clears it) — never a clock running out on its own.
 function pactChatSetLoading(t, on) {
   if (!t) return;
   clearTimeout(t._loadTimer); t._loadTimer = null;
   t._loading = !!on;
-  if (on) t._loadTimer = setTimeout(() => { if (t._loading) { t._loading = false; pactChatPaint(t); } }, 12000);
+  if (!on) { t._loadTimedOut = false; return; }
+  t._loadTimedOut = false;
+  const arm = () => {
+    t._loadTimer = setTimeout(() => {
+      if (!t._loading) return;   // real data (or an error) already cleared it — nothing to escalate
+      t._loadTimedOut = true;
+      pactChatPaint(t);
+      pactChatRetryLoad(t);
+      arm();   // keep trying — see the doc comment above for why giving up here is the actual bug
+    }, 12000);
+  };
+  arm();
 }
+/** Ask again for this tab's current state — the SAME resync call pactRestoreState's own first-load
+ *  already fires (see its `restoredKeys`/1500ms setTimeout), re-issued because the earlier attempt's
+ *  REPLY may simply never have arrived (see pactChatSetLoading's doc comment). Harmless to repeat: a
+ *  resync is idempotent and the server answers unconditionally, even a "nothing changed" reply
+ *  (lib/workspace.mjs's `open`/`resync` handling), which still clears the loader on arrival. */
+function pactChatRetryLoad(t) {
+  if (!t || !t.key) return;
+  wsPost("control", { action: "resync", args: { sessionKey: t.key, scoped: true } });
+}
+// ===== PACT LOADING VIEW — pure helper (sliced for unit tests; see lib/pactLoadingView.test.mjs)
+// What the "no messages yet" placeholder should say. `loading` alone is the ordinary first dozen
+// seconds; `timedOut` means a load has been running long enough that silence would start to look
+// like the conversation is simply empty (see pactChatSetLoading) — admit that plainly instead of
+// letting the generic empty-chat hint impersonate it. Returns null when there's nothing to say here
+// at all (not loading → the caller shows its own ordinary empty-conversation hint instead).
+function pactLoadingView(loading, timedOut) {
+  if (!loading) return null;
+  return timedOut
+    ? { cls: "pc-loading pc-loading-slow", text: "Still loading this conversation… taking longer than usual — retrying" }
+    : { cls: "pc-loading", text: "Loading conversation…" };
+}
+// ===== end PACT LOADING VIEW pure helper =====
 // Catch a tab up to the server's authoritative state the moment you switch to it — the fix for "I had to
 // refresh to see the latest reply." A background tab only updates from live stream events; if any were
 // dropped (flaky mobile link) it can sit stale until a reload. Re-asking on activate makes simply LOOKING at
@@ -11290,8 +11339,11 @@ function pactChatPaint(t) {
   // While a tab's transcript is still being fetched (page load / history resume), show a loader instead of a
   // blank box or the empty-state hint — so the seconds it takes to pull a big conversation through the tunnel
   // read as "loading", not "broken/empty". Once messages exist the loader is moot (real content replaces it).
-  const empty = t._loading
-    ? [el("div", { class: "pc-loading" }, [el("span", { class: "pc-loading-bar" }, []), el("span", { class: "pc-loading-lbl" }, ["Loading conversation…"])])]
+  // Past 12s (pactLoadingView's `timedOut` branch), this ESCALATES rather than giving up and falling through
+  // to the empty hint below — see pactChatSetLoading's doc comment for the exact bug report this replaced.
+  const loadingView = pactLoadingView(t._loading, t._loadTimedOut);
+  const empty = loadingView
+    ? [el("div", { class: loadingView.cls }, [el("span", { class: "pc-loading-bar" }, []), el("span", { class: "pc-loading-lbl" }, [loadingView.text])])]
     : [el("div", { class: "hint", style: "padding:10px" }, ["Ask the agent to explore, write, or test Pact in the Ouronet repo."])];
   scroll.replaceChildren(...(nodes.length ? nodes : empty));
   stick.apply(wasNearBottom);

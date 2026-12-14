@@ -2350,6 +2350,12 @@ body.pact-wgrip-dragging .pact-wgrip { pointer-events: auto; }
   border-radius: 3px; background: var(--accent); will-change: transform;
   animation: pcLoadSlide 1.15s ease-in-out infinite; }
 .pc-loading-lbl { color: var(--ink-dim); font-size: 11.5px; }
+/* Past 12s of no reply (pactLoadingView's `timedOut` branch) — same bar, but the label + its bar go
+   amber so "this is taking unusually long" actually reads as a distinct state, not just more of the
+   same quiet spinner. See pactChatSetLoading's doc comment for the bug report this fixes. */
+.pc-loading-slow .pc-loading-lbl { color: #f59e0b; font-weight: 600; }
+.pc-loading-slow .pc-loading-bar { background: color-mix(in srgb, #f59e0b 20%, transparent); }
+.pc-loading-slow .pc-loading-bar::after { background: #f59e0b; }
 @keyframes pcLoadSlide { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
 @media (prefers-reduced-motion: reduce) { .pc-loading-bar::after { animation: none; width: 100%; opacity: .5; } }
 .pc-perm { align-self: stretch; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px;

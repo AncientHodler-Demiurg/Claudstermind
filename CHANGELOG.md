@@ -4,6 +4,67 @@ All notable changes to Claudstermind. The newest version's number must match
 `package.json` (`changelog-version.test.mjs` enforces it — a bump can't merge undocumented).
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions are semver.
 
+## [2.4.6] - 2026-12-14
+### Fixed — a version-bumping deploy no longer leaves chat gated ("Restart Required") on every panel
+
+A web-only deploy (one that changes no engine code — e.g. v2.4.5's REPL-pane removal) reloaded the web
+onto the new version but deliberately left the always-up session engine (`sessiond`) on the OLD version,
+to avoid interrupting live agents (the deploy-survivable-agents property). But the chat **version-gate**
+(`wsVersionMismatch` in `dashboard/public/app.js`) disables sending on EVERY panel whenever the web's
+version ≠ the engine's stamped `engineVersion` — so the "survivable" engine was left *unreachable*:
+prompts silently refused to send, the Pact workspace wouldn't continue, and the only hint was a "restart
+the engine" banner. Reported as *"he's not answering my prompts… Pact also doesn't want to continue"*
+after a web-only deploy.
+
+**The fix:** a reload/deploy that changes the running VERSION now restarts the engine too, so the two
+can never be stranded on different versions with chat gated.
+- `lib/deployPlan.mjs` gains a `versionChanged` seam; a bump forces `sessiond` into the restart set even
+  with no daemon-code change (`daemonAffected = daemonCodeChanged || versionGate`), with its own reason +
+  banner. New result fields `daemonCodeChanged` / `versionGate` (additive; existing fields unchanged).
+- `dashboard/server.mjs`: `startSelfRestart` sets `versionChanged` from `version !== runningVersion`
+  (the running process is about to be replaced by a newer on-disk build); the deploy panel
+  (`gatherDeployProcesses`) sets it from live-vs-pending so its banner warns honestly.
+
+Same-version reloads (crash recovery, a config reload, an untracked-asset swap) still keep the engine and
+its agents alive — only a genuine version change forces the bounce, which is exactly when the gate would
+otherwise block chat.
+
+### Fixed — the Pact workspace no longer sits on a blank screen after a deploy, with zero feedback
+
+*"after i deploy a new version, and i reload the pact workspace, it takes a ton of time sitting at
+empty screen before anything appears... after a couple of minutes still nothing... cant we at least
+show a progress bar or something, that something is loading?... this conversation seems dead... so
+something is definetly fucked... give me feedback what the fuck is going on."*
+
+**Investigated directly against the running engine, not guessed:** the engine itself was never slow
+or stuck. A resync for the heaviest Pact conversation (a 27 MB transcript) answered in 50ms; a second,
+separately-restarted conversation answered in 6ms. No OOM, no crash-loop, no lost data — every saved
+conversation's transcript was fully intact on disk throughout.
+
+**Root cause was client-side:** `pactChatSetLoading` armed a flat 12-SECOND TIMEOUT that silently
+flipped a tab's loading flag back off whether or not its data had actually arrived. A resync's REQUEST
+succeeds instantly (an HTTP accept), but its REPLY rides the separate SSE stream — which can still be
+re-establishing right when a deploy restarts the engine (made more likely by the bug just above: before
+that fix, EVERY version-bumping deploy forced exactly this kind of engine bounce). Past 12 seconds, the
+loader silently gave way to the generic "ask the agent to explore…" empty-conversation hint —
+indistinguishable from a brand-new, genuinely empty chat. It didn't just stop helping; it actively lied
+once it gave up, which reads as proof the conversation is gone rather than merely slow to catch up.
+
+**The fix:** never silently give up. Past 12s, `pactLoadingView` escalates to a distinct, amber "Still
+loading this conversation… taking longer than usual — retrying" state instead of reverting to the empty
+hint, and `pactChatSetLoading` nudges a fresh resync (`pactChatRetryLoad`) every 12s for as long as
+loading stays true — ended only by the real data arriving (every genuine completion path already calls
+`pactChatSetLoading(t, false)`) or an explicit server error, never a clock running out on its own.
+
+New tests: `lib/pactLoadingView.test.mjs` (7). Full suite: 2510 passing.
+
+**Deploy note: every file this release touches (`lib/deployPlan.mjs`, `dashboard/server.mjs`,
+`dashboard/public/app.js`, `styles.css`) is web-only by `DAEMON_PATHS` — but this release's OWN fix
+means deploying it bumps the running version, which now unconditionally restarts `sessiond` too (the
+new `versionGate` rule, working exactly as designed): a one-time catch-up cost so the engine and the
+web land on the same version and chat is never gated. Every deploy AFTER this one restarts `sessiond`
+only when it genuinely needs to.**
+
 ## [2.4.5] - 2026-12-14
 ### Removed — the Pact workspace's REPL terminal pane
 

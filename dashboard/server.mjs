@@ -529,7 +529,7 @@ async function workspaceSummaries() {
   } catch { /* engine unreachable — treat as no live sessions */ }
   return [];
 }
-export async function gatherDeployProcesses(liveSha) {
+export async function gatherDeployProcesses(liveSha, liveVersion = null) {
   const sessiond = probeSessiond();
   let apps = [];
   try {
@@ -538,17 +538,23 @@ export async function gatherDeployProcesses(liveSha) {
     if (s.running) { const r = await AGG.api("/api/status"); if (r.ok) live = r.data?.projects ?? null; }
     apps = localhostProcesses(registryProjects(MASTER_ROOT), s.running ? live : null);
   } catch { apps = []; }
-  const processes = [webProcess({ version: readVersion().version }), sessiond, ...apps];
+  const ver = readVersion();
+  const processes = [webProcess({ version: ver.version }), sessiond, ...apps];
   const changedFiles = deployChangedFiles(liveSha);
   const daemonInstalled = sessiond.status !== "not-installed" && sessiond.status !== "unknown";
-  const plan = deployPlan(changedFiles, { daemonInstalled });
+  // A deploy carries the on-disk (HEAD) version to the live box; if that differs from what's live now,
+  // the engine must restart too or the chat version-gate blocks every panel (see lib/deployPlan.mjs).
+  const deployVersionChanged = !!(liveVersion && ver.version && ver.version !== liveVersion);
+  const plan = deployPlan(changedFiles, { daemonInstalled, versionChanged: deployVersionChanged });
   // The guard's authoritative busy count — computed at request time from the engine's own snapshot,
   // so it can't be bypassed with a stale client view. Web-only deploys never warn (client-side).
   const busy = anyBusy(await workspaceSummaries());
   // The LOCAL reload plan (running web sha → on-disk HEAD, incl. working tree), so the UI can tell you
   // whether a Reload will also restart the engine (interrupting agents) or is web-only (agents survive).
+  // A version bump alone forces the engine restart too (version != runningVersion), same as the gate.
+  const reloadVersionChanged = !!(ver.version && ver.runningVersion && ver.version !== ver.runningVersion);
   let reloadDaemonAffected = true;
-  try { reloadDaemonAffected = deployPlan(deployChangedFiles(readVersion().gitSha), { daemonInstalled }).daemonAffected; } catch { reloadDaemonAffected = true; }
+  try { reloadDaemonAffected = deployPlan(deployChangedFiles(ver.gitSha), { daemonInstalled, versionChanged: reloadVersionChanged }).daemonAffected; } catch { reloadDaemonAffected = true; }
   return { ok: true, processes, changedFiles, plan, banner: deployBannerText(plan), busy, reloadDaemonAffected };
 }
 
@@ -662,8 +668,10 @@ export function subscribeRestartLog(fn) { RESTART.subs.add(fn); return () => RES
 export function startSelfRestart(overrides = {}) {
   if (RESTART.running) return { ok: false, reason: "already-running", message: "A restart pre-flight is already in progress." };
   RESTART.running = true; RESTART.log = []; RESTART.result = null; RESTART.startedAt = Date.now();
-  // Restart the session engine (sessiond) ONLY when engine code changed since THIS web process started
-  // — otherwise a web/client-only reload would needlessly interrupt in-flight agent turns and lose a
+  // Restart the session engine (sessiond) when engine code changed since THIS web process started, OR
+  // when the reload bumps the running VERSION — the chat version-gate disables sending on every panel
+  // whenever the engine's stamped version != the web's (see lib/deployPlan.mjs / app.js wsVersionMismatch).
+  // Otherwise a SAME-VERSION web/client-only reload would needlessly interrupt in-flight agent turns and lose a
   // pending prompt (the deploy-survivable-agents property). deployChangedFiles(runningSha) covers both
   // committed (runningSha..HEAD) and working-tree changes the reload will load. Can't tell → be safe
   // and restart the engine too. A web-only reload keeps sessiond (and every running agent) alive.
@@ -682,9 +690,14 @@ export function startSelfRestart(overrides = {}) {
   const { forceDaemon, daemonAffectedFn, ...restOverrides } = overrides;
   let restartDaemon = true;
   try {
+    const ver = readVersion();
+    // version != runningVersion ⇒ this reload changes the running version, so the engine must come up
+    // on it too or the version-gate blocks chat on every panel. runningVersion is frozen at THIS
+    // process's start; version is re-read live from disk — they differ exactly when a reload bumps it.
+    const versionChanged = !!(ver.version && ver.runningVersion && ver.version !== ver.runningVersion);
     restartDaemon = daemonAffectedFn
       ? !!daemonAffectedFn()
-      : deployPlan(deployChangedFiles(readVersion().gitSha)).daemonAffected;
+      : deployPlan(deployChangedFiles(ver.gitSha), { versionChanged }).daemonAffected;
   } catch { restartDaemon = true; }
   if (forceDaemon) restartDaemon = true;
   overrides = restOverrides;
@@ -984,9 +997,9 @@ const handler = async (req, res) => {
   if (path === "/api/admin/processes" && req.method === "GET") {
     if (!who.canExecute) return sendJSON(res, 403, { ok: false, reason: "read-only", message: "The ancient role is required to view deploy processes." });
     res.setHeader("cache-control", "no-store");
-    let liveSha = null;
-    try { const live = await (await fetch("https://brain.ancientholdings.eu/api/version", { signal: AbortSignal.timeout(3000) })).json(); liveSha = live?.gitSha || null; } catch { /* live unreachable — diff falls back to the working tree */ }
-    try { return sendJSON(res, 200, await gatherDeployProcesses(liveSha)); }
+    let liveSha = null, liveVersion = null;
+    try { const live = await (await fetch("https://brain.ancientholdings.eu/api/version", { signal: AbortSignal.timeout(3000) })).json(); liveSha = live?.gitSha || null; liveVersion = live?.version || null; } catch { /* live unreachable — diff falls back to the working tree */ }
+    try { return sendJSON(res, 200, await gatherDeployProcesses(liveSha, liveVersion)); }
     catch (e) { return sendJSON(res, 200, { ok: false, message: String(e && e.message || e), processes: [], changedFiles: [], plan: deployPlan([]), banner: deployBannerText(deployPlan([])) }); }
   }
   // ---- self-restart safety: pre-flight + gated restart trigger (see lib/selfRestart.mjs) ----
