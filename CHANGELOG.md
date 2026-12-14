@@ -4,6 +4,49 @@ All notable changes to Claudstermind. The newest version's number must match
 `package.json` (`changelog-version.test.mjs` enforces it — a bump can't merge undocumented).
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions are semver.
 
+## [2.4.5] - 2026-12-14
+### Removed — the Pact workspace's REPL terminal pane
+
+*"Okay, i think its time to remove the repl terminal from the pact workspace, it has served no
+purpose, and we have failed using it for what it was designed."*
+
+The right column of the Pact IDE used to hold a REPL-terminal pane below the chat: a manual
+`▶ Run` of a `.repl` file streaming its output over SSE (`lib/pactRun.mjs`, `GET /api/pact/run`),
+plus an "ambient activity" panel polling for running `pact`/gate processes on the work machine
+(`lib/replActivity.mjs`, `GET /api/pact/repl-activity`) so a long gate run wouldn't look
+indistinguishable from a stalled agent. Removed outright, per the report above — it never got used
+for what it was built for, and the agent's own tool-output rendering in the chat (Bash/REPL stdout,
+unaffected by this change) already covers the actual need.
+
+**What's gone:**
+- The whole terminal pane, on both desktop (`viewPact`'s right column) and mobile (the ☰ menu's
+  "REPL" entry + its full-screen stage) — chat now has the right column to itself.
+- The manual runner (`pactRunRepl`/`pactTermAppend`/the ▶ Run button on a `.repl` box) and the
+  ambient-activity panel (`pactActivityPanel`/`pactActivityPoll`, polling every 4s).
+- The chat⇄terminal collapse toggle (`pactToggleCollapse`, the ▾/▸ buttons, the persisted
+  `collapse` field in `_ide-state.json`) — with only one pane left in the column, there is nothing
+  left to collapse against.
+- Server routes `GET /api/pact/run` and `GET /api/pact/repl-activity`, and the now-orphaned
+  `lib/pactRun.mjs` + `lib/replActivity.mjs` (deleted, along with their tests).
+
+**What's NOT gone:** `.repl` is still a recognised file TYPE in the editor — StoicSyntax syntax
+coloring, the read-only medallion view, fold, copy-all, and PDF export all still work on a `.repl`
+file exactly as they do on a `.pact` file. Only the ability to *run* one from the IDE, and the
+ambient process monitor, were removed. The agent's own Bash-run `.repl` test output still surfaces
+inline in the chat transcript (`tool_result` rows) — that path is untouched.
+
+Updated 4 existing tests whose pinned source strings referenced the removed wiring
+(`lib/chatShellRegionEdges.test.mjs`, `lib/pactSoloChat.test.mjs`, `lib/pactCockpitWiring.test.mjs`'s
+comment, plus two stale doc-comment mentions of "the REPL" as a nav destination in
+`mobile-cockpit.js`/`mobile-lab.html`); deleted 4 test files for the removed modules
+(`lib/pactRun.test.mjs`, `lib/replActivity.test.mjs`, `lib/pactActivityPanel.test.mjs`,
+`lib/pactActivityWiring.test.mjs`). Full suite: 2499 passing.
+
+**Deploy note: this touches `dashboard/public/app.js` + `styles.css` (web) AND
+`dashboard/server.mjs` (web — two routes + their imports removed; no `lib/workspace.mjs` change, so
+NO `sessiond` restart needed). A page reload picks up the client/CSS half; the route removal needs
+the web service restarted.**
+
 ## [2.4.4] - 2026-12-03
 ### Added — the "queued while busy" message is now captured server-side (a mempool), not lost to a browser going offline
 

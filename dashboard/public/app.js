@@ -1026,7 +1026,6 @@ function render() {
   if (!(VIEW === "admin" && ADMIN_SECTION === "keys") && KEYS_ES) keysStop();
   if (VIEW !== "git" && GIT_TIMER) { clearInterval(GIT_TIMER); GIT_TIMER = null; }
   if (VIEW !== "localhost" && LH_TIMER) { clearInterval(LH_TIMER); LH_TIMER = null; }
-  if (VIEW !== "pact" && typeof PACT_RUN_ES !== "undefined" && PACT_RUN_ES) { try { PACT_RUN_ES.close(); } catch {} PACT_RUN_ES = null; }
   if (VIEW !== "pact" && typeof PACT_CHAT !== "undefined" && PACT_CHAT) {
     // A live auto-continue sweep keeps its stream and its watchdog; everything else is torn down.
     if ((PACT_CHAT.tabs || []).some((t) => t && t._autoContinue)) pactChatDetachUI();
@@ -5947,11 +5946,12 @@ function attachStickController(scrollEl, opts = {}) {
 
 /* ---------- Pact IDE (Workspace › Pact) ----------
    A Pact development workspace, structured as an IDE, whose folder tree points at the Ouronet Pact
-   repo on disk (read via /api/pact/*). Three zones: a left file tree, a center editor (Zone A, ~75%),
-   and a right column (Zone B, ~25%) split into an AI-chat top and a REPL-terminal bottom.
-   Phase 1a (here): nav + 3-zone shell + a real lazy folder tree + plain-text file viewer.
-   Next: StoicSyntax syntax coloring, markdown rendering, multi-pane tabs, and the live `.repl`
-   terminal runner; then Phase 2 wires the chat tabs + "pact brain". */
+   repo on disk (read via /api/pact/*). Two zones: a left file tree, a center editor (Zone A, ~75%),
+   and a right column (Zone B, ~25%) holding the AI chat.
+   (A REPL-terminal pane used to occupy the bottom of the right column — a manual `▶ Run` of a
+   `.repl` file plus an ambient gate/process-activity monitor. Removed (v2.4.5): it never got used
+   for what it was built for. `.repl` files are still a recognised file TYPE — syntax coloring, the
+   read-only medallion view, fold, copy-all, PDF export — just no longer runnable from here.) */
 function pactFileIcon(name) {
   const n = name.toLowerCase();
   if (n.endsWith(".pact")) return "⬡";
@@ -6071,162 +6071,6 @@ let PACT_MOBILE_PAINT_CB = null;      // ()=>… set by viewPactMobile's chatSta
 // Mobile compose size toggle: NORMAL (autosize, grows with what you type) ⇄ BIG (a tall fixed box for
 // composing a long prompt). The old "collapse to one line" was imperceptible on an empty box (autosize
 // already made it one line), so the ⌃/⌄ button looked broken — now it flips to a clearly BIGGER box.
-let PACT_COMPOSE_BIG = (() => { try { return localStorage.getItem("pact.compose.big") === "1"; } catch { return false; } })();
-// ---- Pact .repl terminal runner: stream `pact <file>.repl` over SSE into the right-column terminal.
-let PACT_RUN_ES = null;
-function pactTermEl() { return document.querySelector(".pact-terminal"); }
-function pactTermAppend(text, cls) {
-  const t = pactTermEl(); if (!t) return;
-  t.appendChild(el("span", cls ? { class: cls } : {}, [text]));
-  t.scrollTop = t.scrollHeight;
-}
-function pactStopRun() { if (PACT_RUN_ES) { try { PACT_RUN_ES.close(); } catch {} PACT_RUN_ES = null; } }
-function pactRunRepl(rel) {
-  const t = pactTermEl(); if (!t) return;
-  pactStopRun();
-  t.replaceChildren();
-  pactTermAppend("❯ pact " + rel.split("/").pop() + "\n", "pt-cmd");
-  let es;
-  try { es = new EventSource("/api/pact/run?path=" + encodeURIComponent(rel)); }
-  catch { pactTermAppend("[cannot start run]\n", "pt-err"); return; }
-  PACT_RUN_ES = es;
-  es.addEventListener("out", (e) => pactTermAppend(JSON.parse(e.data).chunk));
-  es.addEventListener("err", (e) => pactTermAppend(JSON.parse(e.data).chunk, "pt-err"));
-  es.addEventListener("exit", (e) => { const d = JSON.parse(e.data); pactTermAppend("\n[exit " + d.code + " · " + d.ms + " ms]\n", d.code === 0 ? "pt-ok" : "pt-err"); pactStopRun(); });
-  es.addEventListener("fail", (e) => { pactTermAppend("\n[error: " + (JSON.parse(e.data).message || "spawn failed") + "]\n", "pt-err"); pactStopRun(); });
-  // Native connection error (server end / drop). Guarded so a clean exit doesn't print a spurious line.
-  es.addEventListener("error", () => { if (PACT_RUN_ES) { pactTermAppend("\n[disconnected]\n", "pt-err"); pactStopRun(); } });
-}
-
-// ---- Pact REPL terminal: AMBIENT activity (not just the manual ▶ Run above). "During a working
-// session the agent runs, often concurrently... From the UI there is NO indication any of it is
-// happening -- the chat just goes quiet for six minutes. The operator cannot tell a long gate from a
-// stalled agent." Polls GET /api/pact/repl-activity (lib/replActivity.mjs does the actual process/log/
-// gate detection on the work machine) and renders: running processes (command/cwd/elapsed), the
-// REPL/tools/_gate.py table + a green/red verdict chip once something's finished (or a live
-// completion-count progress bar while it's still running), and a small history strip of past runs.
-// Lives ABOVE the existing manual-run `.pact-terminal` output — that pane is UNTOUCHED, still exactly
-// what ▶ Run drives.
-// ===== PACT ACTIVITY PANEL — pure helpers (sliced for unit tests; see lib/pactActivityPanel.test.mjs)
-function pactActivityProcLabel(cmdline) {
-  const c = String(cmdline || "");
-  const pactM = c.match(/\bpact\s+(\S+)/);
-  if (pactM) return "pact " + pactM[1].split("/").pop();
-  if (/_gate\.py/.test(c)) return "gate (full suite)";
-  if (/_suite_stats\.py/.test(c)) return "suite stats";
-  const toolM = c.match(/tools\/(_[^/\s]*\.py)/);
-  if (toolM) return toolM[1];
-  const last = c.trim().split(/\s+/).pop();
-  return last || "(unknown)";
-}
-function pactActivityElapsed(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return "—";
-  const totalSec = Math.floor(ms / 1000);
-  const m = Math.floor(totalSec / 60), s = totalSec % 60;
-  return m > 0 ? (m + "m " + String(s).padStart(2, "0") + "s") : (s + "s");
-}
-// ===== end PACT ACTIVITY PANEL pure helpers =====
-
-let PACT_ACTIVITY_TIMER = null;
-let PACT_ACTIVITY_RENDER = null;   // the currently-mounted panel's render fn — desktop XOR mobile, never both at once
-
-/** Builds the activity panel DOM once; `render(data)` repaints it from a /api/pact/repl-activity poll.
- *  Shared by desktop (viewPact) and mobile (termStage) — same data, same renderer, no second copy to
- *  drift. Starts in a calm "nothing detected" state (render(null)) so it never flashes empty. */
-function pactActivityPanel() {
-  const procsEl = el("div", { class: "pact-activity-procs" }, []);
-  const gateEl = el("div", { class: "pact-activity-gate" }, []);
-  const histEl = el("div", { class: "pact-activity-hist" }, []);
-  const idleEl = el("div", { class: "pact-activity-idle hint" }, ["No Pact/REPL activity detected."]);
-  const root = el("div", { class: "pact-activity" }, [procsEl, gateEl, histEl, idleEl]);
-
-  function renderProcs(processes) {
-    if (!processes || !processes.length) { procsEl.replaceChildren(); procsEl.hidden = true; return; }
-    procsEl.hidden = false;
-    procsEl.replaceChildren(...processes.map((p) => el("div", { class: "pact-activity-proc" }, [
-      el("span", { class: "pact-activity-dot" }, []),
-      el("span", { class: "pact-activity-proc-label" }, [pactActivityProcLabel(p.cmdline)]),
-      el("span", { class: "pact-activity-proc-cwd", title: p.cwd || "" }, [p.cwd ? p.cwd.split("/").slice(-2).join("/") : ""]),
-      el("span", { class: "pact-activity-proc-elapsed" }, [pactActivityElapsed(p.elapsedMs)]),
-    ])));
-  }
-
-  function gateTable(rows) {
-    if (!rows || !rows.length) return null;
-    const head = el("div", { class: "pact-activity-row pact-activity-row-hd" }, [
-      el("span", {}, ["secs"]), el("span", {}, ["+"]), el("span", {}, ["−"]), el("span", {}, ["fail"]), el("span", {}, ["entrypoint"]),
-    ]);
-    const body = rows.map((r) => el("div", { class: "pact-activity-row" + (r.broken ? " --broken" : "") }, [
-      el("span", {}, [r.secs.toFixed(1)]),
-      el("span", {}, [String(r.positive)]),
-      el("span", {}, [String(r.negative)]),
-      el("span", {}, [String(r.failures)]),
-      el("span", { class: "pact-activity-row-path" }, [r.path]),
-    ]));
-    return el("div", { class: "pact-activity-table" }, [head, ...body]);
-  }
-
-  function renderGate(gate, progress) {
-    gateEl.replaceChildren();
-    if (progress) {
-      gateEl.hidden = false;
-      const pct = progress.total ? Math.max(0, Math.min(100, Math.round((progress.completed / progress.total) * 100))) : 0;
-      const bar = el("div", { class: "pact-activity-bar" }, [el("div", { class: "pact-activity-bar-fill", style: "width:" + pct + "%" }, [])]);
-      const label = el("div", { class: "pact-activity-progress-label" }, [
-        progress.completed + "/" + progress.total + " entrypoints · " + progress.path + " (" + progress.secs.toFixed(1) + "s, " + progress.asserts + " asserts)"
-        + (progress.failingSoFar ? "  ⚠ " + progress.failingSoFar + " failing so far" : ""),
-      ]);
-      gateEl.append(bar, label);
-      return;
-    }
-    if (!gate) { gateEl.hidden = true; return; }
-    gateEl.hidden = false;
-    const parts = [];
-    if (gate.verdict) {
-      const green = gate.verdict === "GREEN";
-      parts.push(el("div", { class: "pact-gate-chip " + (green ? "--green" : "--red") },
-        [green ? "🟢 GATE GREEN" : "🔴 GATE FAILED" + (gate.reason ? ": " + gate.reason : "")]));
-    }
-    if (gate.summary) {
-      parts.push(el("div", { class: "pact-activity-summary" }, [
-        "wall " + gate.summary.wallSeconds.toFixed(1) + "s · " + gate.summary.assertions + " assertions ("
-        + gate.summary.positive + " positive, " + gate.summary.negative + " negative)",
-      ]));
-    }
-    const table = gateTable(gate.rows);
-    if (table) parts.push(table);
-    gateEl.replaceChildren(...parts);
-  }
-
-  function renderHistory(history) {
-    if (!history || !history.length) { histEl.replaceChildren(); histEl.hidden = true; return; }
-    histEl.hidden = false;
-    histEl.replaceChildren(el("span", { class: "pact-activity-hist-lbl" }, ["History:"]), ...history.map((h) => {
-      const green = h.verdict === "GREEN";
-      const when = h.at ? new Date(h.at).toLocaleTimeString() : "";
-      const tip = when + (h.summary ? " · " + h.summary.assertions + " assertions" : "") + (h.reason ? " · " + h.reason : "");
-      return el("span", { class: "pact-activity-hist-chip " + (green ? "--green" : "--red"), title: tip }, [green ? "🟢" : "🔴"]);
-    }));
-  }
-
-  function render(data) {
-    const d = data || {};
-    renderProcs(d.processes);
-    renderGate(d.gate, d.progress);
-    renderHistory(d.history);
-    const nothing = !(d.processes && d.processes.length) && !d.gate && !d.progress;
-    idleEl.hidden = !nothing;
-  }
-  render(null);
-  return { el: root, render };
-}
-
-/** One poll of /api/pact/repl-activity, repainting whichever panel (desktop or mobile) is currently
- *  mounted. A read-only GET — a 403 (remote viewer, local-only) or a network hiccup just skips this
- *  tick silently; the next one tries again. */
-function pactActivityPoll() {
-  fetch("/api/pact/repl-activity").then((r) => r.json()).then((j) => { if (j && j.ok && PACT_ACTIVITY_RENDER) PACT_ACTIVITY_RENDER(j); }).catch(() => {});
-}
 // ---- Multi-group tabbed editor (Zone A). Up to 6 boxes, each with its own tabs; the tree opens a
 // file into the ACTIVE box; ⊞ splits (adds a box), × closes it. Content is fetched once per tab and
 // cached, so switching tabs is instant. Files render per type: .pact/.repl → StoicSyntax coloring,
@@ -6782,11 +6626,6 @@ function pactEdRenderGroup(g) {
     sel.addEventListener("click", (e) => e.stopPropagation());
     sel.addEventListener("change", (e) => { e.stopPropagation(); pactEdSetGroupWorktree(g, sel.value); });
     ctx.push(sel);
-  }
-  if (active && active.name.toLowerCase().endsWith(".repl")) {
-    const run = el("button", { class: "pact-run-btn", title: "Run this .repl and stream the output" }, ["▶ Run"]);
-    run.addEventListener("click", (e) => { e.stopPropagation(); pactRunRepl(active.path); });
-    ctx.push(run);
   }
   if (active && active.name.toLowerCase().endsWith(".md")) {
     const md = el("button", { class: "pact-ed-ico", title: active.editing ? "Preview the rendered markdown" : "Edit the raw markdown" }, [active.editing ? "👁" : "✎"]);
@@ -8442,9 +8281,12 @@ function pactStateFlush(keepalive) {
   const state = pactStateSnapshot(); if (state) pactStatePut(state, keepalive);
 }
 // The opaque blob the store persists: open file paths per editor box (+ active/font/weights), chat
-// tab identity (key/name/draft/order/active), right-zone collapse, and the chat-name map. NEVER file
-// contents — those live on disk / autosave (U3). Group + tab identity is stored by INDEX, since the
-// live `id`/`seq` counters are minted fresh on every rebuild and wouldn't survive a reload.
+// tab identity (key/name/draft/order/active), and the chat-name map. NEVER file contents — those
+// live on disk / autosave (U3). Group + tab identity is stored by INDEX, since the live `id`/`seq`
+// counters are minted fresh on every rebuild and wouldn't survive a reload.
+// (A right-zone `collapse` field — chat vs. the now-removed REPL terminal pane — used to live here
+// too; dropped with the terminal in v2.4.5. The store is opaque to the backend, so an old device's
+// stale saved `collapse` value, if any, is simply never read again — no migration needed.)
 function pactStateSnapshot() {
   if (!PACT_ED || !PACT_CHAT) return null;
   pactChatSaveDraft();   // fold the active tab's live compose text into its tab before snapshotting
@@ -8457,10 +8299,8 @@ function pactStateSnapshot() {
     tabs: PACT_CHAT.tabs.map((t) => ({ key: t.key, name: t.name, draft: t.draft || "", resume: t.resume || null, prime: !!t.prime, worktree: t.worktree || null, model: t.model || null, effort: t.effort || null, ultracode: !!t.ultracode, migrations: t.migrations || [], promptStates: t.promptStates || {}, bookmarks: Array.isArray(t.bookmarks) ? t.bookmarks : [], autoContinue: !!t._autoContinue, autoCount: t._autoCount || 0, autoCap: t._autoCap || PACT_AUTO_CAP })),
     activeIndex: Math.max(0, PACT_CHAT.tabs.findIndex((t) => t.id === PACT_CHAT.activeId)),
   };
-  const right = document.querySelector(".pact-right");
-  const collapse = right ? (right.classList.contains("pr-chat-collapsed") ? "chat" : right.classList.contains("pr-term-collapsed") ? "term" : null) : null;
   // `ackBase` — the per-worktree acknowledged baseline tree SHAs (Acknowledge diffstat); syncs across devices.
-  return { v: 1, editor, chat, collapse, chatNames: PACT_CHAT_NAMES || {}, ackBase: (PACT_ED && PACT_ED._ackBase) || {} };
+  return { v: 1, editor, chat, chatNames: PACT_CHAT_NAMES || {}, ackBase: (PACT_ED && PACT_ED._ackBase) || {} };
 }
 // ===== PACT DRAFT RESTORE RACE — pure helper (sliced out for unit tests; see lib/pactDraftRestoreRace.test.mjs)
 // pactRestoreState's "keep what was typed in the meantime" merge (below): drawing the device's last-
@@ -8569,7 +8409,6 @@ async function pactRestoreState() {
   /* Now that the tabs are real and seeded, say which of them genuinely have nothing to show. A tab
      restored from the device cache never gets a loader; one with no cached rows gets it here. */
   try { for (const t of (PACT_CHAT && PACT_CHAT.tabs) || []) if (t.key && !(t.msgs && t.msgs.length)) pactChatSetLoading(t, true); } catch {}
-  try { if (saved.collapse) pactRestoreCollapse(saved.collapse); } catch {}
   // Every tab this restore ended up with (the server's own list, plus any locally-created ones just
   // re-appended above) is now a tab this browser has genuinely SEEN — seed PACT_IDE_KNOWN_KEYS so this
   // device's very first save can't look like a stale write and get its own current, correct tabs
@@ -8691,13 +8530,6 @@ function pactRestoreChat(ch) {
     for (const key of restoredKeys) if (PACT_CHAT.tabs.some((t) => t.key === key)) wsPost("control", { action: "resync", args: { sessionKey: key, scoped: true } });
   }, 1500);
 }
-function pactRestoreCollapse(mode) {
-  const right = document.querySelector(".pact-right"); if (!right) return;
-  right.classList.remove("pr-chat-collapsed", "pr-term-collapsed");
-  if (mode === "chat") right.classList.add("pr-chat-collapsed");
-  else if (mode === "term") right.classList.add("pr-term-collapsed");
-  pactSyncCollapseBtns();
-}
 // Fold the active chat tab's live compose text into its own `draft` before a render tears the shared
 // textarea down (tab switch, new/close tab) or before a snapshot — so drafts survive per-tab.
 function pactChatSaveDraft() {
@@ -8740,22 +8572,6 @@ function pactFmtThought(ms) {
   return mm ? h + "h " + mm + "m" : h + "h";
 }
 // ===== end PACT DURATION pure helper =====
-// Collapse one right-zone pane (chat / REPL) so the other fills the whole column. Mutually
-// exclusive — collapsing one un-collapses the other. State lives as a class on `.pact-right`.
-function pactSyncCollapseBtns() {
-  const right = document.querySelector(".pact-right"); if (!right) return;
-  const chatC = right.classList.contains("pr-chat-collapsed");
-  const termC = right.classList.contains("pr-term-collapsed");
-  right.querySelectorAll(".pcx-chat").forEach((b) => { b.textContent = chatC ? "▸" : "▾"; b.title = chatC ? "Expand the chat" : "Collapse the chat — give the REPL the whole area"; });
-  right.querySelectorAll(".pcx-term").forEach((b) => { b.textContent = termC ? "▸" : "▾"; b.title = termC ? "Expand the REPL" : "Collapse the REPL — give the chat the whole area"; });
-}
-function pactToggleCollapse(pane) {
-  const right = document.querySelector(".pact-right"); if (!right) return;
-  if (pane === "chat") { if (right.classList.toggle("pr-chat-collapsed")) right.classList.remove("pr-term-collapsed"); }
-  else { if (right.classList.toggle("pr-term-collapsed")) right.classList.remove("pr-chat-collapsed"); }
-  pactSyncCollapseBtns();
-  pactStateSave();
-}
 // Rename a chat tab (double-click its name, or the history rename control). The chosen name is stored
 // in the shared PACT_CHAT_NAMES map (keyed by the tab's sessionKey) so local + remote agree, and on
 // the tab object for the live label.
@@ -9318,9 +9134,6 @@ function pactChatInit(host) {
   PACT_TICK_TIMER = setInterval(pactChatTickTimer, 1000);   // live "thinking… M:SS" elapsed readout
   clearInterval(PACT_HEAL_TIMER);
   PACT_HEAL_TIMER = setInterval(pactChatSelfHeal, 4000);    // recover a stuck tab even if the stream stops delivering heartbeats (~8s with the WS_HEAL_ACTIVE_QUIET_MS throttle)
-  clearInterval(PACT_ACTIVITY_TIMER);
-  PACT_ACTIVITY_TIMER = setInterval(pactActivityPoll, 4000);   // ambient REPL/gate activity — see pactActivityPanel
-  pactActivityPoll();   // don't make the panel wait out the first 4s tick to show anything
 }
 // Ask the server for the authoritative state of any tab that's stuck (marked busy but silent), or the
 // active tab that looks idle right after a turn (a dropped deepwork status). Runs on the SSE heartbeat AND
@@ -9499,10 +9312,6 @@ function pactTabsDisplayOrder(tabs) {
 function pactChatDetachUI() {
   pactCacheTabs();                                          // keep the rows for the return trip
   clearInterval(PACT_TICK_TIMER); PACT_TICK_TIMER = null;   // an elapsed readout nobody can see
-  // Unlike PACT_HEAL_TIMER (protects live conversation state, kept running in the background even
-  // while the view is detached), the activity panel has nothing left to paint — its DOM goes with the
-  // rest of the detached IDE — so there's no reason to keep polling the server every 4s for it.
-  clearInterval(PACT_ACTIVITY_TIMER); PACT_ACTIVITY_TIMER = null;
   document.getElementById("pact-sync-cue")?.remove();   // don't leave the sync banner orphaned
 }
 function pactChatStop() {
@@ -9520,7 +9329,6 @@ function pactChatStop() {
      always nulled these; this is the same discipline on Pact's side. */
   clearInterval(PACT_HEAL_TIMER); PACT_HEAL_TIMER = null;
   clearInterval(PACT_TICK_TIMER); PACT_TICK_TIMER = null;
-  clearInterval(PACT_ACTIVITY_TIMER); PACT_ACTIVITY_TIMER = null; PACT_ACTIVITY_RENDER = null;
   document.getElementById("pact-sync-cue")?.remove();   // don't leave the sync banner orphaned after leaving Pact
   if (PACT_CHAT && PACT_CHAT.es) { try { PACT_CHAT.es.close(); } catch {} PACT_CHAT.es = null; }
 }
@@ -12279,8 +12087,6 @@ function pactChatRender() {
     WS_MODES.map((m) => el("option", { value: m.id }, [m.short])));
   modeSel.value = PACT_CHAT.mode;
   modeSel.addEventListener("change", () => { PACT_CHAT.mode = modeSel.value; pactPaintPermission(); });
-  const chatCollapse = el("button", { class: "pact-ed-ico pact-collapse pcx-chat" }, ["▾"]);
-  chatCollapse.addEventListener("click", () => pactToggleCollapse("chat"));
   // Per-device "solo chat" toggle (see PACT_CHAT_FULL_KEY). In the chat header so it survives its own
   // effect — when solo mode hides the editor region, this button (living in the chat) stays clickable
   // to turn it back off. Desktop only; mobile Pact is already one-screen-at-a-time (defaults to chat).
@@ -12339,8 +12145,8 @@ function pactChatRender() {
   const mob = pactIsMobile();   // declared up-front: both the header split (headKids) and the model bar below read it
   const headActions = el("div", { class: "pc-head-actions" }, [add, hist, sync]);
   const headKids = mob
-    ? [el("div", { class: "pc-tabs" }, tabs), add, hist, sync, compactBtn, bmWrap, el("span", { class: "ws-spacer" }, []), headBulb, modelNow, pactModelSel, usageEl, modeSel, soloBtn, chatCollapse]
-    : [el("div", { class: "pc-tabs" }, tabs), el("span", { class: "ws-spacer" }, []), headActions, soloBtn, chatCollapse];
+    ? [el("div", { class: "pc-tabs" }, tabs), add, hist, sync, compactBtn, bmWrap, el("span", { class: "ws-spacer" }, []), headBulb, modelNow, pactModelSel, usageEl, modeSel, soloBtn]
+    : [el("div", { class: "pc-tabs" }, tabs), el("span", { class: "ws-spacer" }, []), headActions, soloBtn];
   // ── The model bar (desktop): every model/session control in one place, below the composer.
   // Left → right: model selector · what's ACTUALLY running · context · agent swarm ··· Compact · Bypass.
   // Readouts left, actions right. `modelNow` and `usageEl` are the SAME nodes the existing update paths
@@ -12479,7 +12285,7 @@ function pactChatRender() {
       kind: "pact",
       core: scroll,
       slots: {
-        headExtra: [headActions, soloBtn, chatCollapse],
+        headExtra: [headActions, soloBtn],
         composeExtra: [imgFileInput, composeExtras],
         // ROLE SUBSTITUTION, not a trailing slot. Each of these IS the package's control for that
         // role, so it is mounted where that role belongs — repo/worktree before 🕐/☆/⇕Full, the model
@@ -12630,7 +12436,6 @@ function pactChatRender() {
   if (pactIsMobile()) pcStick.dockMode(pactSeamBulb, "stick-mode--seam");
   else pcStick.modeTag.classList.add("--gone");
   requestAnimationFrame(() => pactChatAutosize(input));   // size to any restored draft once the pane has real layout
-  pactSyncCollapseBtns();
   pactRenderUsageLimits();   // the head was just rebuilt — restore the plan-usage badge from PACT_CHAT.usageLimits
   if (active) { pactChatPaint(active); pactPaintAttachment(active); }   // restore any attachments when switching tabs
 }
@@ -12678,21 +12483,10 @@ function viewPact() {
   ]);
   treeEl.style.setProperty("--pk-tree-font", PACT_TREE_FONT + "px");
   const chatEl = el("div", { class: "pact-chat" }, []);   // filled by pactChatInit() below
-  const termOut = el("pre", { class: "pact-terminal" }, ["Open a .repl file and press ▶ Run to stream it here.\n"]);
-  const termClear = el("button", { class: "pact-term-clear", title: "Clear the terminal" }, ["clear"]);
-  termClear.addEventListener("click", () => termOut.replaceChildren());
-  const termCollapse = el("button", { class: "pact-ed-ico pact-collapse pcx-term" }, ["▾"]);
-  termCollapse.addEventListener("click", () => pactToggleCollapse("term"));
-  // Ambient activity — ABOVE the manual-run output, which stays exactly as it was. See
-  // pactActivityPanel's own doc comment; polling starts in pactChatInit (below, via rightEl → chatEl).
-  const activityPanel = pactActivityPanel();
-  PACT_ACTIVITY_RENDER = activityPanel.render;
-  const termEl = el("div", { class: "pact-term" }, [
-    el("div", { class: "pact-zone-hd" }, ["❯ REPL terminal", el("span", { class: "ws-spacer" }, []), termClear, termCollapse]),
-    activityPanel.el,
-    termOut,
-  ]);
-  const rightEl = el("div", { class: "pact-right" }, [chatEl, termEl]);
+  // The right column used to hold a REPL-terminal pane below the chat (a manual `▶ Run` of a .repl
+  // file plus an ambient gate/process-activity monitor) — removed (v2.4.5), it never got used for
+  // what it was built for. Chat now has the whole column to itself.
+  const rightEl = el("div", { class: "pact-right" }, [chatEl]);
   // THE CHAT COLUMN IS TUNABLE. It was a fixed 4:1 share of the work area with a 600px floor — one
   // number, chosen once, for every screen and every job. Reported: "I need the width of the Pact
   // workspace to be a bit bigger on desktop, or rather make it manually tunable."
@@ -12750,8 +12544,8 @@ function viewPact() {
 // ---- Pact workspace — MOBILE re-layout (v1.3.0 track). SAME PACT_ED/PACT_CHAT state as desktop
 // viewPact(), rendered as a fixed app-shell: a top bar with a ☰ hamburger, ONE full-screen stage, and a
 // left slide-menu (Twitter/X-style) that swaps the whole stage. Discrete — one element at a time. This is
-// a re-LAYOUT of existing state, not a fork: the tree (loadPactDir), the editor (pactEdRenderBody/CM), the
-// chat (pactChatRender) and the REPL terminal are all reused. M1 = shell + menu + stage routing. The
+// a re-LAYOUT of existing state, not a fork: the tree (loadPactDir) and the editor (pactEdRenderBody/CM)
+// and chat (pactChatRender) are all reused. M1 = shell + menu + stage routing. The
 // per-box file up-arrow (M2), the tree→double-donut picker (M3) and the chat/history up-arrows (M4) are
 // left as seams — see docs/work/pact-mobile/DESIGN.md.
 function viewPactMobile() {
@@ -12828,10 +12622,9 @@ function viewPactMobile() {
       const sub = g.active ? g.active.split("/").pop() : "empty box";
       items.push(menuItem(pactRoman(i + 1), "Box " + pactRoman(i + 1), sub, sel.kind === "box" && sel.boxId === g.id, () => select({ kind: "box", boxId: g.id })));
     });
-    // 3) Chat + REPL
-    items.push(el("div", { class: "pactm-cat" }, ["Chat + REPL"]));
+    // 3) Chat
+    items.push(el("div", { class: "pactm-cat" }, ["Chat"]));
     items.push(menuItem("💬", "Chat", "", sel.kind === "chat", () => select({ kind: "chat" })));
-    items.push(menuItem("❯", "REPL", "", sel.kind === "repl", () => select({ kind: "repl" })));
     menu.replaceChildren(...items);
   }
 
@@ -13396,30 +13189,12 @@ function viewPactMobile() {
     if (xBtn) { xBtn.addEventListener("click", drop); xBtn.addEventListener("touchend", drop); }
     wsPost("control", { action: "sessions", args: { repo: PACT_REPO } });   // trigger the fetch → pactChatRoute sets PACT_CHAT.sessions + fires PACT_MOBILE_SESSIONS_CB
   }
-  function termStage() {
-    if (!cache.term) {
-      const out = el("pre", { class: "pact-terminal" }, ["Open a .repl file and press ▶ Run to stream it here.\n"]);
-      const clear = el("button", { class: "pact-term-clear", type: "button", title: "Clear the terminal" }, ["clear"]);
-      clear.addEventListener("click", () => out.replaceChildren());
-      // Same ambient-activity panel as desktop — one implementation, shared. Mounted ABOVE the manual
-      // runner's output; polling itself starts in pactChatInit (same timer, either layout).
-      const activityPanel = pactActivityPanel();
-      PACT_ACTIVITY_RENDER = activityPanel.render;
-      cache.term = el("div", { class: "pact-term pactm-pane" }, [
-        el("div", { class: "pact-zone-hd" }, ["❯ REPL terminal", el("span", { class: "ws-spacer" }, []), clear]),
-        activityPanel.el,
-        out,
-      ]);
-    }
-    return cache.term;
-  }
   function renderStage() {
     if (!PACT_ED) return;
     const sel = currentSel();
     let content, label;
     if (sel.kind === "tree") { content = treeStage(); label = "File tree"; }
     else if (sel.kind === "chat") { content = chatStage(); label = "Chat"; }
-    else if (sel.kind === "repl") { content = termStage(); label = "REPL terminal"; }
     else {
       const g = PACT_ED.groups.find((x) => x.id === sel.boxId) || PACT_ED.groups[0];
       const i = PACT_ED.groups.indexOf(g);

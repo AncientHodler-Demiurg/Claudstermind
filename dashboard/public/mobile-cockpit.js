@@ -191,7 +191,7 @@
        repository chooser — already one button away in the left pane, which is itself reachable from
        its rail and from the Chats riser. Three doors to one room, in a row where every slot is width
        taken from Send. Pact keeps its ☰ (app.js .pactm-cbar): there it moves between BOXES — tree,
-       editor groups, REPL — which is navigation this pane has no equivalent of. */
+       editor groups — which is navigation this pane has no equivalent of. */
     var attachBtn = el("button", { class: "mc-ico", type: "button", title: "Attach" }, ["📎"]);
     /* THE COUNTDOWN BELONGS ON THE SWITCH THAT OWNS IT — the same rule the desktop send group follows
        (chat-shell-ui.js roundsEl), and the same format: "3/10" for the batch, "3/10 · 6s" while it is
@@ -221,7 +221,7 @@
     var sendBtn = el("button", { class: "mc-snd", type: "button" }, ["➤"]);
     /* `slots.buttons` — extra HOST buttons at the left of the row, beside attach. Core needs none:
        everything its ☰ opened is reachable from the rails and the risers. PACT needs exactly one —
-       its ☰ moves between BOXES (the file tree, the editor groups, the REPL), which this pane has no
+       its ☰ moves between BOXES (the file tree, the editor groups), which this pane has no
        equivalent of, so dropping it from Core was never a reason to drop it there. A slot rather than
        a second row, because the row is the scarcest space on the screen. */
     var btnrow = el("div", { class: "mc-btnrow" }, (slots.buttons || []).concat(

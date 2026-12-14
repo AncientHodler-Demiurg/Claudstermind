@@ -1744,7 +1744,6 @@ body.pact-wgrip-dragging .pact-wgrip { pointer-events: auto; }
    full-width for file names instead of the buttons crushing them. */
 .pact-ed-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 5px; padding: 3px 6px;
   border-top: 1px solid var(--line); background: var(--panel); }
-.pact-ed-foot .pact-run-btn { padding: 2px 8px; }
 /* Per-box "✓ Keep (N)" — accept the agent's edits to THIS box only (tied to its worktree). Green so it
    stands out from the neutral footer icons; only shown when the box has unaccepted agent edits. */
 .pact-ed-keep { flex: 0 0 auto; padding: 2px 10px; border-radius: 6px; font-weight: 700; font-size: 11.5px;
@@ -2100,23 +2099,15 @@ body.pact-wgrip-dragging .pact-wgrip { pointer-events: auto; }
 .pact-right { flex: 1 1 0; min-width: min(600px, 40vw); display: flex; flex-direction: column; gap: 10px;
   position: relative; /* containing block for .ws-pane-dialog-overlay — scopes new dialogs to THIS pane,
   not the viewport. .ws-pane gets the same effect for free via its existing `contain: layout paint`. */ }
-/* Same fence for the chat/terminal zone: the compose box's per-keystroke autosize reflow now stays
-   inside .pact-chat (a small, capped message list) instead of forcing a whole-page layout. Paired with
+/* Same fence for the chat zone: the compose box's per-keystroke autosize reflow now stays inside
+   .pact-chat (a small, capped message list) instead of forcing a whole-page layout. Paired with
    the .pact-ed-group containment above, typing in the Pact chat no longer touches the editor grid. */
-.pact-chat, .pact-term { flex: 1; min-height: 0; display: flex; flex-direction: column; contain: layout paint;
+.pact-chat { flex: 1; min-height: 0; display: flex; flex-direction: column; contain: layout paint;
   background: var(--panel2); border: var(--seam-w, 1px) solid var(--edge, var(--line)); border-radius: 12px; overflow: hidden; }
 .pact-zone-hd { display: flex; align-items: center; gap: 8px; padding: 8px 10px; font-weight: 700; font-size: 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
-/* Collapse a pane to just its header bar so the sibling fills the column. */
-.pact-collapse { flex: 0 0 auto; }
-.pact-right.pr-chat-collapsed .pact-chat { flex: 0 0 auto; }
-.pact-right.pr-chat-collapsed .stick-wrap-pc, .pact-right.pr-chat-collapsed .pc-compose { display: none; }
-.pact-right.pr-chat-collapsed .pact-chat .pact-zone-hd { border-bottom: 0; }
-.pact-right.pr-term-collapsed .pact-term { flex: 0 0 auto; }
-.pact-right.pr-term-collapsed .pact-terminal { display: none; }
-.pact-right.pr-term-collapsed .pact-term .pact-zone-hd { border-bottom: 0; }
 /* SOLO CHAT (per-device, localStorage cm.pact.chatfull.v1): hide the tree + editor + drag-grip so the
-   chat/REPL column fills the whole workspace — for a screen too small to show both. The `!important`
-   on .pact-right overrides any inline `flex:0 0 <px>px` a custom chat-width drag left on it
+   chat column fills the whole workspace — for a screen too small to show both. The `!important` on
+   .pact-right overrides any inline `flex:0 0 <px>px` a custom chat-width drag left on it
    (pactApplyChatW); min/max-width likewise, so it can actually span the full area. The toggle button
    (.pcx-solo) lives in the chat header, which stays visible here, so it can be switched back off. */
 .pact-ide.pact-chat-full .pact-tree,
@@ -2124,54 +2115,6 @@ body.pact-wgrip-dragging .pact-wgrip { pointer-events: auto; }
 .pact-ide.pact-chat-full .pact-wgrip { display: none; }
 .pact-ide.pact-chat-full .pact-right { flex: 1 1 100% !important; min-width: 0 !important; max-width: none !important; }
 .pact-ed-ico.pcx-solo.--on { color: var(--acc); background: color-mix(in srgb, var(--acc) 18%, transparent); }
-
-/* Editor Run button (.repl files) + the live REPL terminal. */
-.pact-run-btn { flex: 0 0 auto; padding: 3px 12px; border-radius: 7px; font-size: 12px; font-weight: 700; cursor: pointer;
-  background: #34d399; border: 1px solid #34d399; color: #05271b; }
-.pact-run-btn:hover { filter: brightness(1.06); }
-.pact-term-clear { flex: 0 0 auto; padding: 2px 8px; border-radius: 6px; font-size: 10.5px; cursor: pointer;
-  background: var(--chip); border: 1px solid var(--line); color: var(--ink-dim); }
-.pact-term-clear:hover { color: var(--ink); }
-.pact-terminal { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 8px 10px; white-space: pre-wrap; word-break: break-word;
-  font: 11.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: #cbd5e1; background: #0b0f14; }
-.pact-terminal .pt-cmd { color: #34d399; font-weight: 700; }
-.pact-terminal .pt-err { color: #f87171; }
-.pact-terminal .pt-ok  { color: #34d399; }
-
-/* Ambient REPL/gate activity (above the manual-run terminal, same pane) — "the chat just goes quiet
-   for six minutes... the operator cannot tell a long gate from a stalled agent." */
-.pact-activity { flex: 0 0 auto; max-height: 46%; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 8px;
-  border-bottom: 1px solid var(--line); background: var(--panel2); font-size: 12px; }
-.pact-activity-idle { padding: 2px 0; }
-.pact-activity-procs { display: flex; flex-direction: column; gap: 4px; }
-.pact-activity-proc { display: flex; align-items: center; gap: 7px; }
-/* The ring pulses via OPACITY on a ::after pseudo-element — NOT an animated box-shadow on the dot
-   itself. See the long note on wsWorkPulse above: a box-shadow animation repaints every frame on the
-   main thread (measured there as 54% of all main-thread work with 8 panes open); opacity is handled
-   entirely by the compositor. Same established pattern, reused rather than reinvented. */
-.pact-activity-dot { position: relative; flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: #34d399; }
-.pact-activity-dot::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; pointer-events: none;
-  box-shadow: 0 0 0 3px rgba(52,211,153,.5); opacity: 0; will-change: opacity;
-  animation: wsWorkPulse 1.8s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .pact-activity-dot::after { animation: none; opacity: .6; } }
-.pact-activity-proc-label { font-weight: 700; color: var(--ink); }
-.pact-activity-proc-cwd { color: var(--ink-dim); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pact-activity-proc-elapsed { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: var(--ink-soft); }
-.pact-gate-chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 11.5px; width: fit-content; }
-.pact-gate-chip.--green { background: color-mix(in srgb, #34d399 20%, transparent); color: #34d399; }
-.pact-gate-chip.--red { background: color-mix(in srgb, #f87171 20%, transparent); color: #f87171; }
-.pact-activity-summary { color: var(--ink-dim); }
-.pact-activity-table { display: flex; flex-direction: column; font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; max-height: 160px; overflow-y: auto; }
-.pact-activity-row { display: grid; grid-template-columns: 56px 48px 48px 40px 1fr; gap: 6px; padding: 1px 0; }
-.pact-activity-row-hd { color: var(--ink-dim); font-weight: 700; position: sticky; top: 0; background: var(--panel2); }
-.pact-activity-row.--broken { color: #f87171; }
-.pact-activity-row-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pact-activity-bar { height: 5px; border-radius: 999px; background: var(--chip); overflow: hidden; }
-.pact-activity-bar-fill { height: 100%; background: #34d399; transition: width .4s ease; }
-.pact-activity-progress-label { color: var(--ink-dim); }
-.pact-activity-hist { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.pact-activity-hist-lbl { color: var(--ink-dim); font-size: 11px; }
-.pact-activity-hist-chip { cursor: default; font-size: 13px; }
 
 /* Pact chat (Zone B top) — multi-tab agentic chat on the Ouronet repo. */
 .pact-chat { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
@@ -2527,7 +2470,7 @@ body.pact-wgrip-dragging .pact-wgrip { pointer-events: auto; }
      is applied as an inline style. */
   .pact-wgrip { display: none; }
   .pact-right { flex: 0 0 auto !important; min-width: 0 !important; }
-  .pact-chat, .pact-term { flex: 0 0 auto; min-height: 140px; }
+  .pact-chat { flex: 0 0 auto; min-height: 140px; }
   /* Compose buttons collapse to glyphs so Stop + Send don't crush the text box on a phone (mirrors
      the Core cockpit's mobile compose). The busy/deep-work background colors still show through. */
   .pc-send, .pc-stop { font-size: 0; padding: 8px 12px; }
@@ -2554,10 +2497,6 @@ body.pact-wgrip-dragging .pact-wgrip { pointer-events: auto; }
   .pactm-tree { overflow: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 8px 6px; }
   .pactm-tree .pact-node { font-size: 14px; padding: 6px 8px; }   /* bigger tap targets on a phone */
   .pactm-pane { min-height: 0; }
-  /* The chat pane is reused verbatim from the desktop renderer, which includes a ▾ collapse button that
-     hands the REPL its space by toggling a class on `.pact-right`. There's no `.pact-right` on the mobile
-     stage (chat is full-screen), so the button is dead here — hide it (M1 report flagged it). */
-  .pactm .pact-collapse { display: none; }
 
   /* Left slide-menu drawer (Twitter/X-style): overlay + backdrop, slides from the left, closes on a pick
      or a backdrop tap. Scoped to .pactm so it overlays only the stage, never the app's bottom tab bar. */
