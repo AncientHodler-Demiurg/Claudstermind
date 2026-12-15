@@ -9248,6 +9248,12 @@ function pactChatTickTimer() {
   if (!PACT_CHAT || !PACT_CHAT.host) return;
   pactSyncCue();   // reflect stream health every second (independent of whether a tab is busy)
   const t = pactChatActive(); if (!t) return;
+  // Keep the "Loading conversation… · Ns" elapsed alive every second so a load never reads as frozen
+  // (the loader node is static once painted). Only the active tab shows a loader, so only it ticks here.
+  if (t._loading && t._loadAt) {
+    const le = PACT_CHAT.host.querySelector(".pc-loading-elapsed");
+    if (le) { const secs = Math.round((Date.now() - t._loadAt) / 1000); le.textContent = secs >= 1 ? " · " + secs + "s" : ""; }
+  }
   const node = PACT_CHAT.host.querySelector(".pc-timer");
   if (!node || !pactChatBusy(t) || !t._turnStartedAt) return;
   const elapsed = Date.now() - t._turnStartedAt;                     // total turn time — the visible readout
@@ -9913,8 +9919,9 @@ function pactChatSetLoading(t, on) {
   if (!t) return;
   clearTimeout(t._loadTimer); t._loadTimer = null;
   t._loading = !!on;
-  if (!on) { t._loadTimedOut = false; return; }
+  if (!on) { t._loadTimedOut = false; t._loadAt = 0; return; }
   t._loadTimedOut = false;
+  t._loadAt = Date.now();   // when this load started — drives the live "· Ns" elapsed readout (pactChatTickTimer)
   const arm = () => {
     t._loadTimer = setTimeout(() => {
       if (!t._loading) return;   // real data (or an error) already cleared it — nothing to escalate
@@ -11343,7 +11350,7 @@ function pactChatPaint(t) {
   // to the empty hint below — see pactChatSetLoading's doc comment for the exact bug report this replaced.
   const loadingView = pactLoadingView(t._loading, t._loadTimedOut);
   const empty = loadingView
-    ? [el("div", { class: loadingView.cls }, [el("span", { class: "pc-loading-bar" }, []), el("span", { class: "pc-loading-lbl" }, [loadingView.text])])]
+    ? [el("div", { class: loadingView.cls }, [el("span", { class: "pc-loading-bar" }, []), el("span", { class: "pc-loading-lbl" }, [loadingView.text]), el("span", { class: "pc-loading-elapsed", style: "opacity:.6;font-variant-numeric:tabular-nums" }, [""])])]
     : [el("div", { class: "hint", style: "padding:10px" }, ["Ask the agent to explore, write, or test Pact in the Ouronet repo."])];
   scroll.replaceChildren(...(nodes.length ? nodes : empty));
   stick.apply(wasNearBottom);

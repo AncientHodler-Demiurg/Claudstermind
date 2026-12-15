@@ -4,6 +4,49 @@ All notable changes to Claudstermind. The newest version's number must match
 `package.json` (`changelog-version.test.mjs` enforces it — a bump can't merge undocumented).
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions are semver.
 
+## [2.4.7] - 2026-12-15
+### Fixed — conversations stay fast to open forever; a slow load now shows what it's doing
+
+Reported, after opening several long-lived agent conversations at once: *"nothing seems to be working…
+Loading conversation that takes 20 minutes and I don't even know if it's stuck"*, and *"at some point he
+has to read 1 mil lines to get context? this is wrong, we need to work smart."*
+
+**Root cause — the auto-roll was tuned so high it never fired.** Resuming a conversation re-streams the
+SDK's own session `.jsonl` in full — the model's context has to be rebuilt from the transcript, which is
+inherent to resume (the same as any Claude client). The engine already has the "work smart" answer: the
+**roll**, which archives the old head and continues on a fresh, tiny session seeded with a summary + the
+last 200 turns, so `--resume` never re-reads the whole history. But it only triggered at **1000 turns or
+25 MB of distilled prose** — and the prose cap, measured against `JSON.stringify(transcript)`,
+"effectively never binds" (its own comment), while 1000 turns is a 20 MB+ file by the time it hits. So
+real sessions grew unchecked — measured: **27 MB** on OuroborosNetwork/_onchain/Ouronet — and every open
+re-streamed the whole thing, only getting worse as the conversations grew.
+
+**The fix — roll on the actual thing that governs resume speed.**
+- `lib/conversationRoll.mjs`: new `ROLL_SDK_MAX_BYTES` (4 MiB) + `shouldRollSdk()`, measured against the
+  **SDK's own session file** — the `.jsonl` `--resume` re-streams — NOT the distilled transcript. A fresh
+  post-roll session starts at ~100–200 KB (the seed is prose-only — tool rows become `[tool: name]`), so
+  rolls stay infrequent while resume stays bounded **forever**: it can never climb toward "1 million lines."
+- `lib/workspace.mjs` `_maybeRoll`: rolls when EITHER the distilled caps trip OR the SDK file crosses
+  4 MiB, whichever first. Reuses the engine's own `_sdkSessionBytes(s.sessionId)`; `_performRoll`'s
+  "nothing to roll yet" guard makes a byte-triggered call a safe no-op right after a roll, so it can't
+  roll-loop.
+
+### Added — a slow load tells you what it's loading, live
+- `lib/workspace.mjs`: the "Loading conversation history (X MB)…" cue (size + live elapsed, shared by Pact
+  and Core) now fires for any resume over **2 MB** (was 25 MB — so high that the 2–10 MB sessions people
+  actually ran re-streamed with no cue at all, reading as a frozen "Working…"). With the roll now bounding
+  sessions at 4 MB, this surfaces the slow half of a session's life without flashing on a just-rolled one.
+- `dashboard/public/app.js`: the Pact "Loading conversation…" placeholder now shows a live "· Ns" elapsed
+  that ticks every second (via the existing 1 s tick), so a load — or a post-deploy reconnect
+  re-establishing the stream — never reads as frozen.
+
+### Note — echo/Stop latency
+Prompt-echo and Stop lag under a heavy multi-panel load were root-caused to the same two causes above: a
+saturated engine (re-streaming 27 MB sessions) and oversized transcripts starving the browser's paint.
+Both are relieved by the roll fix. The remaining lever, if desktop-grade snappiness is still wanted, is
+incremental/virtualized transcript rendering — a focused follow-up, deliberately not rushed into the
+fragile hot render path here.
+
 ## [2.4.6] - 2026-12-14
 ### Fixed — a version-bumping deploy no longer leaves chat gated ("Restart Required") on every panel
 
